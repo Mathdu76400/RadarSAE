@@ -1,22 +1,23 @@
-"""Pupitre Tkinter optimisé et conforme aux datasheets Hi-Link HLK-LD2450 (V1.03) :
-- Décodage binaire strict (30 octets Little-Endian, signe-amplitude bit 15 = 0x8000).
-- Gestion du repère physique (Dos au radar = repère datasheet / Face au radar = Miroir X).
-- Filtres temps réel débrayables pour la zone proche (< 0,75 m) et les échos statiques (V = 0).
-- Rendu radar 2D bicouche (grille statique mise en cache + calque dynamique 10 Hz sans scintillement).
+"""Pupitre Radar HLK-LD2450 + Tourelle Pan/Tilt PCA9685 :
+- Détection automatique du radar (UART 256000/115200 bauds) et de la carte moteurs PCA9685 (I2C 0x40).
+- Bascule automatique entre Mode Réel, Semi-Simulation (Moteurs ou Radar seul) et Simulation complète.
+- Balayage moteur Auto ou Manuel (-90°/+90° horizontal, -30°/+30° vertical) avec blocage clavier en Auto.
+- Cône de vision 120° mobile et projection invariante des cibles dans le repère fixe de la pièce.
+- Génération et décodage en temps réel des trames binaires 30 octets (protocole Hi-Link V1.03).
 """
 
 from __future__ import annotations
 from collections import deque
-import datetime
 import math
+import random
 import struct
 import sys
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font as tkfont
 
 # ==============================================================================
-# Constantes matérielles & Protocole série HLK-LD2450 (V1.03)
+# Constantes matérielles & Protocole HLK-LD2450 / PCA9685
 # ==============================================================================
 BAUDRATES_SUPPORTES = ["256000", "115200"]
 BAUDRATE_DEFAUT = 256000
@@ -25,17 +26,27 @@ FIN_TRAME = b"\x55\xCC"
 TAILLE_TRAME = 30
 MASQUE_SIGNE = 0x8000
 
-# Limites physiques issues du datasheet HLK-LD2450
-PORTEE_MIN_M = 0.75          # Distance minimale spécifiée (0,75 m)
-PORTEE_MAX_M = 6.00          # Portée nominale maximale (6,0 m)
-ANGLE_MAX_DEG = 60.0         # Champ horizontal nominal (±60°)
-DELAI_PERTE_SIGNAL_S = 1.0
+# Limites physiques du radar et des axes moteurs
+PORTEE_MIN_M = 0.75          # Distance minimale utile du LD2450 (0,75 m)
+PORTEE_MAX_M = 6.00          # Portée maximale nominale (6,0 m)
+DEMI_CONE_H_DEG = 60.0       # Champ horizontal nominal du LD2450 : ±60° (120° total)
+DEMI_CONE_V_DEG = 35.0       # Champ vertical nominal du LD2450 : ±35°
+Z_MIN_M, Z_MAX_M = -3.0, 3.0
 
-# Commandes officielles de configuration (en-tête FD FC FB FA ... fin 04 03 02 01)
+PAN_MIN_DEG, PAN_MAX_DEG = -90.0, 90.0
+TILT_MIN_DEG, TILT_MAX_DEG = -30.0, 30.0
+
+# Configuration I2C PCA9685 (Raspberry Pi bus 1, adresse 0x40)
+PCA9685_BUS_I2C = 1
+PCA9685_ADRESSE = 0x40
+CANAL_SERVO_PAN = 0          # Canal 0 : horizontal (-90° à +90°)
+CANAL_SERVO_TILT = 1         # Canal 1 : vertical (-30° à +30°)
+SERVO_PULSE_MIN_US = 500.0   # Impulsion à -90°
+SERVO_PULSE_MAX_US = 2500.0  # Impulsion à +90°
+
+# Commandes officielles HLK-LD2450
 CMD_ENABLE_CONFIG = bytes.fromhex("FD FC FB FA 04 00 FF 00 01 00 04 03 02 01")
 CMD_MULTI_TARGET = bytes.fromhex("FD FC FB FA 02 00 90 00 04 03 02 01")
-CMD_QUERY_MODE = bytes.fromhex("FD FC FB FA 02 00 91 00 04 03 02 01")
-CMD_READ_VERSION = bytes.fromhex("FD FC FB FA 02 00 A0 00 04 03 02 01")
 CMD_END_CONFIG = bytes.fromhex("FD FC FB FA 02 00 FE 00 04 03 02 01")
 
 PUCES_USB_TTL = {
@@ -45,39 +56,13 @@ PUCES_USB_TTL = {
     0x067B: "PL2303",
 }
 
-# Trames de référence extraites des manuels officiels Hi-Link
-TRAMES_EXEMPLES = [
-    (
-        "Datasheet V1.03 (X=-782 mm, Y=+1713 mm, V=-16 cm/s)",
-        bytes.fromhex(
-            "AA FF 03 00 "
-            "0E 03 B1 86 10 00 40 01 "
-            "00 00 00 00 00 00 00 00 "
-            "00 00 00 00 00 00 00 00 "
-            "55 CC"
-        ),
-    ),
-    (
-        "Manuel Sec.6 (X=+2750 mm, Y=+3655 mm, V=-17 cm/s)",
-        bytes.fromhex(
-            "AA FF 03 00 "
-            "BE 8A 47 8E 11 00 68 01 "
-            "00 00 00 00 00 00 00 00 "
-            "00 00 00 00 00 00 00 00 "
-            "55 CC"
-        ),
-    ),
-    (
-        "Scénario 3 cibles (dont 1 écho proche <0,75 m)",
-        bytes.fromhex(
-            "AA FF 03 00 "
-            "00 00 B8 80 00 00 68 01 "   # C1 : X=0, Y=184 mm, V=0 (écho proche < 0,75 m)
-            "0E 03 B1 86 10 00 68 01 "   # C2 : X=-782 mm, Y=1713 mm, V=-16 cm/s
-            "BE 8A 47 8E 25 80 68 01 "   # C3 : X=+2750 mm, Y=3655 mm, V=+37 cm/s
-            "55 CC"
-        ),
-    ),
-]
+# Paramètres de mise en page et palettes
+PERIODE_BOUCLE_MS = 50       # 20 Hz pour fluidité des moteurs et du cône
+REF_RADAR, REF_TABLEAU = (620, 500), (520, 430)
+MIN_RADAR, MIN_TABLEAU = (380, 300), (320, 260)
+SEUIL_COTE = 1.15
+PART_PANNEAU_COTE, PART_PANNEAU_DESSOUS, PART_TABLEAU = 0.37, 0.44, 0.35
+COLONNES_TABLEAU = (0.03, 0.18, 0.32, 0.46, 0.60, 0.74, 0.87)
 
 COULEURS_CIBLES = ["#E63946", "#2A9D8F", "#F77F00"]
 
@@ -85,21 +70,20 @@ THEMES = {
     "dark": {
         "fond": "#0F172A",
         "panneau": "#1E293B",
-        "carte": "#0F172A",
-        "radar_fond": "#090E1A",
-        "radar_grille": "#1E293B",
-        "radar_mort": "#172033",
-        "radar_axe": "#475569",
+        "carte": "#0B1120",
         "bordure": "#334155",
-        "titre": "#F8FAFC",
+        "traits": "#38BDF8",
+        "graduations": "#2DD4BF",
+        "cone_fill": "#172A46",
+        "cone_bord": "#38BDF8",
+        "zone_morte": "#1E293B",
         "texte": "#CBD5E1",
         "secondaire": "#94A3B8",
-        "accent": "#38BDF8",
+        "titre": "#F8FAFC",
+        "contour": "#F8FAFC",
         "bouton": "#2563EB",
-        "bouton_alt": "#0D9488",
-        "bouton_scan": "#4F46E5",
-        "bouton_multi": "#D97706",
-        "bouton_stop": "#DC2626",
+        "bouton_auto": "#0D9488",
+        "bouton_manuel": "#D97706",
         "octet_entete": "#1D4ED8",
         "octet_fin": "#6D28D9",
         "octet_vide": "#334155",
@@ -109,23 +93,22 @@ THEMES = {
         "warn_fg": "#FBBF24",
     },
     "light": {
-        "fond": "#F8FAFC",
-        "panneau": "#FFFFFF",
-        "carte": "#F1F5F9",
-        "radar_fond": "#F8FAFC",
-        "radar_grille": "#CBD5E1",
-        "radar_mort": "#E2E8F0",
-        "radar_axe": "#64748B",
-        "bordure": "#CBD5E1",
-        "titre": "#0F172A",
-        "texte": "#334155",
+        "fond": "#FFFFFF",
+        "panneau": "#F3F5F8",
+        "carte": "#E2E8F0",
+        "bordure": "#9AA5B4",
+        "traits": "#1F4E79",
+        "graduations": "#0E7C7B",
+        "cone_fill": "#DBEAFE",
+        "cone_bord": "#2563EB",
+        "zone_morte": "#CBD5E1",
+        "texte": "#374151",
         "secondaire": "#64748B",
-        "accent": "#1F4E79",
+        "titre": "#111827",
+        "contour": "#111827",
         "bouton": "#1F4E79",
-        "bouton_alt": "#0E7C7B",
-        "bouton_scan": "#4338CA",
-        "bouton_multi": "#B45309",
-        "bouton_stop": "#DC2626",
+        "bouton_auto": "#0E7C7B",
+        "bouton_manuel": "#B45309",
         "octet_entete": "#2563EB",
         "octet_fin": "#7C3AED",
         "octet_vide": "#94A3B8",
@@ -138,10 +121,38 @@ THEMES = {
 
 
 # ==============================================================================
-# Couche Protocole & Port Série HLK-LD2450
+# Fonctions utilitaires
+# ==============================================================================
+def clamp(val: float, minimum: float, maximum: float) -> float:
+    return min(max(val, minimum), maximum)
+
+
+def normaliser_angle_deg(angle: float) -> float:
+    """Ramène un angle en degrés dans l'intervalle [-180°, +180°]."""
+    while angle > 180.0:
+        angle -= 360.0
+    while angle < -180.0:
+        angle += 360.0
+    return angle
+
+
+def facteur_echelle(largeur: float, hauteur: float, reference: tuple[int, int]) -> float:
+    return max(min(largeur / reference[0], hauteur / reference[1]), 0.05)
+
+
+def police(taille: int, echelle: float, gras: bool = False) -> tuple:
+    return ("Arial", max(6, round(taille * echelle)), "bold" if gras else "normal")
+
+
+def epaisseur(echelle: float) -> int:
+    return max(1, round(2 * echelle))
+
+
+# ==============================================================================
+# Protocole binaire HLK-LD2450 (Encodage & Décodage 30 octets V1.03)
 # ==============================================================================
 class LD2450Protocole:
-    """Décodeur et constructeur de commandes conforme au protocole Hi-Link V1.03."""
+    """Encodeur et décodeur strictement conformes au protocole Hi-Link V1.03."""
 
     @staticmethod
     def decoder_signe_amplitude(val_16bits: int) -> int:
@@ -149,13 +160,36 @@ class LD2450Protocole:
         amplitude = val_16bits & 0x7FFF
         return amplitude if (val_16bits & MASQUE_SIGNE) else -amplitude
 
+    @staticmethod
+    def encoder_signe_amplitude(valeur: float) -> int:
+        """Encode un entier signé en format signe-amplitude 16 bits (bit 15 = 1 si >= 0)."""
+        val_int = int(round(valeur))
+        amplitude = min(abs(val_int), 0x7FFF)
+        return (MASQUE_SIGNE | amplitude) if val_int >= 0 else amplitude
+
+    @classmethod
+    def encoder_trame(cls, cibles_locales: list[dict | None]) -> bytes:
+        """Construit une trame binaire valide de 30 octets (AA FF 03 00 ... 55 CC)."""
+        corps = bytearray(ENTETE_TRAME)
+        for idx in range(3):
+            c = cibles_locales[idx] if idx < len(cibles_locales) else None
+            if c is None:
+                corps.extend(b"\x00" * 8)
+            else:
+                raw_x = cls.encoder_signe_amplitude(c["x_mm"])
+                raw_y = cls.encoder_signe_amplitude(c["y_mm"])
+                raw_v = cls.encoder_signe_amplitude(c["vit_cm_s"])
+                gate_mm = int(c.get("gate_mm", 360)) & 0xFFFF
+                corps.extend(struct.pack("<HHHH", raw_x, raw_y, raw_v, gate_mm))
+        corps.extend(FIN_TRAME)
+        return bytes(corps)
+
     @classmethod
     def decoder_trame(cls, trame: bytes) -> list[dict | None]:
-        """Décode les 3 emplacements cibles (8 octets chacun) d'une trame valide."""
+        """Décode les 3 emplacements cibles d'une trame de 30 octets."""
         cibles: list[dict | None] = []
         for idx in range(3):
-            debut = 4 + idx * 8
-            bloc = trame[debut : debut + 8]
+            bloc = trame[4 + idx * 8 : 4 + (idx + 1) * 8]
             if bloc == b"\x00" * 8:
                 cibles.append(None)
                 continue
@@ -165,882 +199,222 @@ class LD2450Protocole:
             y_mm = cls.decoder_signe_amplitude(raw_y)
             vit_cm_s = cls.decoder_signe_amplitude(raw_vit)
 
-            # Emplacement vide (0,0) ou derrière le plan d'antenne (Y <= 0)
             if (x_mm == 0 and y_mm == 0) or y_mm <= 0:
                 cibles.append(None)
                 continue
 
-            dist_mm = math.hypot(x_mm, y_mm)
-            dist_m = dist_mm / 1000.0
-            angle_deg = math.degrees(math.atan2(x_mm, y_mm))
-
+            dist_m = math.hypot(x_mm, y_mm) / 1000.0
+            angle_local_deg = math.degrees(math.atan2(x_mm, y_mm))
             cibles.append(
                 {
-                    "slot": idx + 1,
                     "x_mm": x_mm,
                     "y_mm": y_mm,
                     "vit_cm_s": vit_cm_s,
                     "gate_mm": gate_mm,
-                    "dist_mm": dist_mm,
                     "dist_m": dist_m,
-                    "angle_deg": angle_deg,
-                    "zone_morte": dist_m < PORTEE_MIN_M,
-                    "statique": vit_cm_s == 0,
-                    "hors_cone": (dist_m > PORTEE_MAX_M) or (abs(angle_deg) > ANGLE_MAX_DEG),
-                    "brut": f"X:{raw_x:04X} Y:{raw_y:04X} V:{raw_vit:04X} G:{gate_mm:04X}",
+                    "angle_local_deg": angle_local_deg,
                 }
             )
         return cibles
 
-    @staticmethod
-    def parser_version_firmware(ack: bytes) -> str | None:
-        """Extrait la version firmware depuis la réponse ACK à la commande 0x00A0."""
-        idx = ack.find(b"\xA0\x01\x00\x00")
-        if idx == -1 or len(ack) < idx + 12:
-            return None
-        fw_type, major, minor = struct.unpack("<HHI", ack[idx + 4 : idx + 12])
-        return f"V{major >> 8}.{major & 0xFF:02d}.{minor:08X} (type 0x{fw_type:04X})"
 
+# ==============================================================================
+# Pilote matériel I2C PCA9685 (Servomoteurs Pan/Tilt)
+# ==============================================================================
+class ControleurMoteursPCA9685:
+    """Pilote I2C PCA9685 (0x40) avec bascule automatique en mode simulé si absent."""
 
-def lister_ports_serie() -> tuple[list[str], str | None]:
-    """Détecte les ports série disponibles (Windows et Linux) en priorisant les puces USB-TTL."""
-    try:
-        from serial.tools import list_ports
-    except ImportError:
-        return ["pyserial non installé"], (
-            f"Bibliothèque 'pyserial' absente dans {sys.executable}. "
-            f"Installe-la avec : pip install pyserial"
+    def __init__(self, bus_id: int = PCA9685_BUS_I2C, adresse: int = PCA9685_ADRESSE):
+        self.bus_id = bus_id
+        self.adresse = adresse
+        self._bus = None
+        self.connecte = False
+        self.info_materiel = "Simulé (PCA9685 non détectée)"
+
+    def detecter_et_initialiser(self) -> bool:
+        self.fermer()
+        smbus_mod = None
+        try:
+            import smbus2 as smbus_mod
+        except ImportError:
+            try:
+                import smbus as smbus_mod
+            except ImportError:
+                self.connecte = False
+                self.info_materiel = "Simulé (bus I2C indisponible)"
+                return False
+
+        try:
+            bus = smbus_mod.SMBus(self.bus_id)
+            # Vérification de présence du composant à l'adresse 0x40
+            old_mode = bus.read_byte_data(self.adresse, 0x00)
+            # Configuration PWM 50 Hz (prescale = round(25MHz / (4096 * 50)) - 1 = 121)
+            bus.write_byte_data(self.adresse, 0x00, (old_mode & 0x7F) | 0x10)  # Sleep
+            bus.write_byte_data(self.adresse, 0xFE, 121)                        # 50 Hz
+            bus.write_byte_data(self.adresse, 0x00, old_mode & 0xEF)            # Wake
+            time.sleep(0.005)
+            bus.write_byte_data(self.adresse, 0x00, (old_mode & 0xEF) | 0xA1)   # Restart + AI
+
+            self._bus = bus
+            self.connecte = True
+            self.info_materiel = f"PCA9685 I2C (0x{self.adresse:02X})"
+            return True
+        except Exception:
+            self.connecte = False
+            self.info_materiel = "Simulé (PCA9685 non détectée)"
+            return False
+
+    def positionner_angles(self, pan_deg: float, tilt_deg: float):
+        """Envoie les consignes PWM aux canaux 0 (Pan) et 1 (Tilt) si la carte est connectée."""
+        if not self.connecte or self._bus is None:
+            return
+        try:
+            self._ecrire_angle_canal(CANAL_SERVO_PAN, clamp(pan_deg, PAN_MIN_DEG, PAN_MAX_DEG))
+            self._ecrire_angle_canal(CANAL_SERVO_TILT, clamp(tilt_deg, TILT_MIN_DEG, TILT_MAX_DEG))
+        except Exception:
+            self.connecte = False
+            self.info_materiel = "Simulé (perte I2C PCA9685)"
+
+    def _ecrire_angle_canal(self, canal: int, angle_deg: float):
+        # 0° -> 1500 µs, -90° -> 500 µs, +90° -> 2500 µs
+        pulse_us = 1500.0 + (angle_deg / 90.0) * ((SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US) / 2.0)
+        pulse_us = clamp(pulse_us, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US)
+        off_tick = int(round(pulse_us * 4096.0 / 20000.0))
+        reg_base = 0x06 + 4 * canal
+        self._bus.write_i2c_block_data(
+            self.adresse,
+            reg_base,
+            [0x00, 0x00, off_tick & 0xFF, (off_tick >> 8) & 0xFF],
         )
 
-    est_windows = sys.platform.startswith("win")
-    ports_usb: list[str] = []
-    ports_autres: list[str] = []
-
-    for p in list_ports.comports():
-        if not est_windows and p.device.startswith("/dev/ttyS") and (not p.hwid or p.hwid == "n/a"):
-            continue
-        desc = p.description if p.description and p.description != "n/a" else ""
-        est_usb_ttl = False
-
-        if p.vid in PUCES_USB_TTL:
-            puce = PUCES_USB_TTL[p.vid]
-            desc = f"{puce} - {desc}" if desc and puce not in desc else puce
-            est_usb_ttl = True
-        elif any(tag in desc.upper() for tag in ("CH343", "CH340", "CP210", "FTDI", "USB-SERIAL", "ACM")):
-            est_usb_ttl = True
-
-        libelle = f"{p.device} ({desc})" if desc else p.device
-        (ports_usb if est_usb_ttl else ports_autres).append(libelle)
-
-    tous = ports_usb + ports_autres
-    return (tous, None) if tous else (["Aucun port détecté"], None)
-
-
-def extraire_nom_port(selection: str) -> str:
-    return selection.split(" (")[0].strip()
-
-
-def ouvrir_liaison_serie(nom_port: str, baudrate: int):
-    import serial
-
-    ser = serial.Serial(
-        port=nom_port,
-        baudrate=baudrate,
-        bytesize=serial.EIGHTBITS,
-        parity=serial.PARITY_NONE,
-        stopbits=serial.STOPBITS_ONE,
-        timeout=0.05,
-        xonxoff=False,
-        rtscts=False,
-        dsrdtr=False,
-    )
-    try:
-        ser.dtr = False
-        ser.rts = False
-    except Exception:
-        pass
-    ser.reset_input_buffer()
-    return ser
+    def fermer(self):
+        if self._bus is not None:
+            try:
+                self._bus.close()
+            except Exception:
+                pass
+            self._bus = None
+        self.connecte = False
 
 
 # ==============================================================================
-# Interface Graphique Tkinter (Pupitre Verrouillé)
+# Pilote matériel UART HLK-LD2450
 # ==============================================================================
-class IHMTramesLD2450:
-    """Pupitre fixe en 3 étapes pour le radar HLK-LD2450."""
+class LecteurRadarLD2450:
+    """Détecte et lit le flux série 30 octets du radar HLK-LD2450."""
 
     def __init__(self):
-        self.mode_sombre = True
-        self.plein_ecran = False
-        self.lecture_continue = False
-        self.compteur_trames = 0
-        self.compteur_octets = 0
-        self.compteurs_cibles = [0, 0, 0]
-        self.index_exemple = 0
-        self._dernier_temps_trame: float | None = None
-        self._historique_temps: deque[float] = deque(maxlen=15)
-        self._alerte_perte_affichee = False
-
-        # Cache géométrique du canevas radar pour éviter tout redessin superflu
-        self._geom_radar: tuple[float, float, float, int, int] = (0.0, 0.0, 0.0, 0, 0)
-        self.historique_positions: list[deque[tuple[float, float]]] = [
-            deque(maxlen=10),
-            deque(maxlen=10),
-            deque(maxlen=10),
-        ]
-        self.cibles_affichees: list[dict | None] = [None, None, None]
-
         self._serial = None
         self._tampon = bytearray()
-        self._derniere_trame: bytes | None = None
-        self._derniere_source = ""
+        self.connecte = False
+        self.port_actif = ""
+        self.baud_actif = BAUDRATE_DEFAUT
+        self.info_materiel = "Simulé (radar non détecté)"
 
-        self.fenetre = tk.Tk()
-        self.fenetre.title("Pupitre Radar HLK-LD2450 (24 GHz • Protocole V1.03)")
-        self._configurer_fenetre()
-
-        self.var_port = tk.StringVar()
-        self.var_baudrate = tk.StringVar(value=str(BAUDRATE_DEFAUT))
-        self.var_face_a_moi = tk.BooleanVar(value=True)
-        self.var_filtre_proche = tk.BooleanVar(value=True)
-        self.var_masquer_fixes = tk.BooleanVar(value=False)
-
-        self._construire_interface()
-        self._appliquer_theme()
-
-        self.fenetre.after(120, self._demarrage_automatique)
-
-        self.fenetre.bind("<F11>", lambda e: self._basculer_plein_ecran())
-        self.fenetre.bind("<Escape>", lambda e: self._quitter_plein_ecran())
-        self.fenetre.protocol("WM_DELETE_WINDOW", self._fermer)
-
-    def _configurer_fenetre(self):
-        ecran_w = self.fenetre.winfo_screenwidth()
-        ecran_h = self.fenetre.winfo_screenheight()
-        self.fenetre.minsize(min(880, ecran_w), min(550, ecran_h))
-
-        largeur = min(1140, ecran_w)
-        hauteur = min(700, ecran_h)
-        pos_x = max(0, (ecran_w - largeur) // 2)
-        pos_y = max(0, (ecran_h - hauteur) // 2)
-        self.fenetre.geometry(f"{largeur}x{hauteur}+{pos_x}+{pos_y}")
-
-    @property
-    def theme(self) -> dict:
-        return THEMES["dark" if self.mode_sombre else "light"]
-
-    @property
-    def baudrate_actif(self) -> int:
+    def detecter_et_ouvrir(self) -> bool:
+        self.fermer()
         try:
-            return int(self.var_baudrate.get().strip())
-        except ValueError:
-            return BAUDRATE_DEFAUT
-
-    # ==========================================================================
-    # Construction de l'interface (géométrie strictement verrouillée)
-    # ==========================================================================
-    def _construire_interface(self):
-        # --- Ligne 1 : Barre d'actions ---
-        self.cadre_top = tk.Frame(self.fenetre, padx=10, pady=6)
-        self.cadre_top.pack(side="top", fill="x")
-
-        self.lbl_app = tk.Label(
-            self.cadre_top, text="HLK-LD2450", font=("Arial", 11, "bold")
-        )
-        self.lbl_app.pack(side="left", padx=(0, 6))
-
-        self.combo_port = ttk.Combobox(
-            self.cadre_top, textvariable=self.var_port, width=20, state="readonly"
-        )
-        self.combo_port.pack(side="left", padx=(2, 1))
-        self.combo_port.bind("<<ComboboxSelected>>", lambda e: self._on_changement_parametres())
-
-        self.combo_baud = ttk.Combobox(
-            self.cadre_top,
-            textvariable=self.var_baudrate,
-            values=BAUDRATES_SUPPORTES,
-            width=7,
-            state="readonly",
-        )
-        self.combo_baud.pack(side="left", padx=2)
-        self.combo_baud.bind("<<ComboboxSelected>>", lambda e: self._on_changement_parametres())
-
-        self.btn_refresh = tk.Button(
-            self.cadre_top, text="↻", font=("Arial", 9, "bold"),
-            relief="flat", padx=6, pady=2, cursor="hand2", command=self.actualiser_ports
-        )
-        self.btn_refresh.pack(side="left", padx=(1, 3))
-
-        self.btn_detecter = tk.Button(
-            self.cadre_top, text="🔍 Auto", font=("Arial", 8, "bold"),
-            relief="flat", padx=7, pady=3, cursor="hand2", command=self.detecter_radar_action
-        )
-        self.btn_detecter.pack(side="left", padx=2)
-
-        self.btn_multi = tk.Button(
-            self.cadre_top, text="🎯 Mode 3 cibles", font=("Arial", 8, "bold"),
-            relief="flat", padx=8, pady=3, cursor="hand2", command=self.activer_mode_multi_cibles
-        )
-        self.btn_multi.pack(side="left", padx=2)
-
-        self.btn_lire_une = tk.Button(
-            self.cadre_top, text="▶ 1 trame", font=("Arial", 8, "bold"),
-            relief="flat", padx=7, pady=3, cursor="hand2", command=self.lire_une_trame_action
-        )
-        self.btn_lire_une.pack(side="left", padx=2)
-
-        self.btn_continu = tk.Button(
-            self.cadre_top, text="⟳ Temps réel", font=("Arial", 8, "bold"),
-            relief="flat", padx=8, pady=3, cursor="hand2", command=self.basculer_lecture_continue
-        )
-        self.btn_continu.pack(side="left", padx=2)
-
-        self.btn_exemple = tk.Button(
-            self.cadre_top, text="★ Exemple", font=("Arial", 8, "bold"),
-            relief="flat", padx=7, pady=3, cursor="hand2", command=self.charger_exemple
-        )
-        self.btn_exemple.pack(side="left", padx=2)
-
-        self.btn_theme = tk.Button(
-            self.cadre_top, text="☀ Clair", font=("Arial", 8, "bold"),
-            relief="flat", padx=7, pady=3, cursor="hand2", command=self.basculer_theme
-        )
-        self.btn_theme.pack(side="right", padx=(4, 0))
-
-        # --- Ligne 2 : Bandeau d'état sur 1 ligne fixe ---
-        self.cadre_statut = tk.Frame(self.fenetre, padx=10, pady=4, highlightthickness=1)
-        self.cadre_statut.pack(side="top", fill="x", padx=10, pady=(0, 6))
-
-        self.lbl_statut = tk.Label(
-            self.cadre_statut,
-            text="● Initialisation et recherche du radar HLK-LD2450...",
-            font=("Consolas", 8, "bold"),
-            anchor="w",
-            height=1,
-        )
-        self.lbl_statut.pack(side="left", fill="x", expand=True)
-
-        # --- Conteneur principal ---
-        self.corps = tk.Frame(self.fenetre, padx=10, pady=2)
-        self.corps.pack(side="top", fill="both", expand=True)
-
-        # ======================================================================
-        # ÉTAPE 1 : Lecture de la trame
-        # ======================================================================
-        self.cadre_etape1 = tk.Frame(self.corps, padx=10, pady=5, highlightthickness=1)
-        self.cadre_etape1.pack(side="top", fill="x", pady=(0, 5))
-
-        self.lbl_t1 = tk.Label(
-            self.cadre_etape1,
-            text="ÉTAPE 1 • Acquisition série UART (256000 bauds • 8N1 • 10 Hz)",
-            font=("Arial", 9, "bold"),
-        )
-        self.lbl_t1.pack(side="top", anchor="w")
-
-        self.lbl_info_lecture = tk.Label(
-            self.cadre_etape1,
-            text="Source : —                            | Heure : --:--:--.--- | Trames : 00000 (0000000 octets) | En attente",
-            font=("Consolas", 8),
-            anchor="w",
-            height=1,
-        )
-        self.lbl_info_lecture.pack(side="top", fill="x", pady=(2, 0))
-
-        # ======================================================================
-        # ÉTAPE 2 : Trame brute (30 octets en grille uniforme)
-        # ======================================================================
-        self.cadre_etape2 = tk.Frame(self.corps, padx=10, pady=5, highlightthickness=1)
-        self.cadre_etape2.pack(side="top", fill="x", pady=(0, 5))
-
-        entete_e2 = tk.Frame(self.cadre_etape2)
-        entete_e2.pack(side="top", fill="x")
-        self.entete_e2 = entete_e2
-
-        self.lbl_t2 = tk.Label(
-            entete_e2,
-            text="ÉTAPE 2 • Trame brute reçue (30 octets hexadécimaux Little-Endian)",
-            font=("Arial", 9, "bold"),
-        )
-        self.lbl_t2.pack(side="left")
-
-        self.cadre_legende = tk.Frame(entete_e2)
-        self.cadre_legende.pack(side="right")
-        self.labels_legende: list[tuple[tk.Label, str]] = []
-        for texte_leg, role in [
-            ("En-tête", "entete"),
-            ("Cible 1", "c1"),
-            ("Cible 2", "c2"),
-            ("Cible 3", "c3"),
-            ("Fin", "fin"),
-        ]:
-            lbl = tk.Label(
-                self.cadre_legende, text=f" {texte_leg} ", font=("Arial", 7, "bold"), fg="white"
-            )
-            lbl.pack(side="left", padx=2)
-            self.labels_legende.append((lbl, role))
-
-        self.cadre_octets = tk.Frame(self.cadre_etape2)
-        self.cadre_octets.pack(side="top", fill="x", pady=(5, 2))
-
-        self.labels_octets: list[tk.Label] = []
-        for idx in range(TAILLE_TRAME):
-            self.cadre_octets.columnconfigure(idx, weight=1, uniform="octet_col")
-            pad_gauche = 6 if idx in (4, 12, 20, 28) else 1
-            lbl_oct = tk.Label(
-                self.cadre_octets, text="--", width=2, font=("Consolas", 8, "bold"),
-                fg="white", pady=2, bg="#334155"
-            )
-            lbl_oct.grid(row=0, column=idx, padx=(pad_gauche, 1), pady=1, sticky="ew")
-            self.labels_octets.append(lbl_oct)
-
-        # ======================================================================
-        # ÉTAPE 3 : Pupitre Radar 2D + 3 fiches à géométrie strictement verrouillée
-        # ======================================================================
-        self.cadre_etape3 = tk.Frame(self.corps, padx=10, pady=6, highlightthickness=1)
-        self.cadre_etape3.pack(side="top", fill="both", expand=True, pady=(0, 4))
-
-        entete_e3 = tk.Frame(self.cadre_etape3)
-        entete_e3.pack(side="top", fill="x", pady=(0, 6))
-        self.entete_e3 = entete_e3
-
-        self.lbl_t3 = tk.Label(
-            entete_e3,
-            text="ÉTAPE 3 • Suivi spatial (0,75 m à 6 m • ±60°) et décodage V1.03",
-            font=("Arial", 9, "bold"),
-        )
-        self.lbl_t3.pack(side="left")
-
-        # Contrôles d'orientation et de filtrage réel dans l'en-tête de l'Étape 3
-        self.lbl_compteur_actifs = tk.Label(
-            entete_e3, text="Actives : 0 / 3", font=("Consolas", 8, "bold"), width=15, anchor="e"
-        )
-        self.lbl_compteur_actifs.pack(side="right")
-
-        self.chk_masquer_fixes = tk.Checkbutton(
-            entete_e3,
-            text="Masquer fixes (V=0)",
-            variable=self.var_masquer_fixes,
-            font=("Arial", 8, "bold"),
-            cursor="hand2",
-            command=self._on_changement_filtres,
-        )
-        self.chk_masquer_fixes.pack(side="right", padx=(6, 8))
-
-        self.chk_filtre_proche = tk.Checkbutton(
-            entete_e3,
-            text="Filtrer < 0,75 m (zone morte)",
-            variable=self.var_filtre_proche,
-            font=("Arial", 8, "bold"),
-            cursor="hand2",
-            command=self._on_changement_filtres,
-        )
-        self.chk_filtre_proche.pack(side="right", padx=(6, 4))
-
-        self.chk_face_a_moi = tk.Checkbutton(
-            entete_e3,
-            text="Radar face à moi (Miroir X)",
-            variable=self.var_face_a_moi,
-            font=("Arial", 8, "bold"),
-            cursor="hand2",
-            command=self._on_changement_orientation,
-        )
-        self.chk_face_a_moi.pack(side="right", padx=(6, 4))
-
-        # Grille principale verrouillée : 43 % radar à gauche / 57 % fiches à droite
-        self.grille_etape3 = tk.Frame(self.cadre_etape3)
-        self.grille_etape3.pack(side="top", fill="both", expand=True)
-        self.grille_etape3.columnconfigure(0, weight=43, uniform="etape3_cols")
-        self.grille_etape3.columnconfigure(1, weight=57, uniform="etape3_cols")
-        self.grille_etape3.rowconfigure(0, weight=1)
-
-        # --- Colonne gauche : Vue polaire Radar 2D ---
-        self.cadre_radar = tk.Frame(self.grille_etape3, padx=4, pady=4, highlightthickness=1)
-        self.cadre_radar.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-
-        self.canvas_radar = tk.Canvas(self.cadre_radar, highlightthickness=0)
-        self.canvas_radar.pack(fill="both", expand=True)
-        self.canvas_radar.bind("<Configure>", self._on_resize_radar)
-
-        # --- Colonne droite : 3 fiches à grille interne fixe ---
-        self.col_fiches = tk.Frame(self.grille_etape3)
-        self.col_fiches.grid(row=0, column=1, sticky="nsew")
-        self.col_fiches.columnconfigure(0, weight=1)
-
-        self.cartes_cibles: list[dict] = []
-        for i in range(3):
-            self.col_fiches.rowconfigure(i, weight=1, uniform="row_cible")
-
-            carte = tk.Frame(self.col_fiches, padx=10, pady=6, highlightthickness=2)
-            carte.grid(row=i, column=0, sticky="nsew", pady=(0 if i == 0 else 5, 0))
-            carte.columnconfigure(0, weight=32, uniform=f"card_c_{i}")
-            carte.columnconfigure(1, weight=34, uniform=f"card_c_{i}")
-            carte.columnconfigure(2, weight=34, uniform=f"card_c_{i}")
-            carte.rowconfigure(0, weight=0)
-            carte.rowconfigure(1, weight=1)
-            carte.rowconfigure(2, weight=1)
-            carte.rowconfigure(3, weight=0)
-
-            # Ligne 0 : En-tête fixe de la fiche
-            entete_carte = tk.Frame(carte)
-            entete_carte.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 3))
-
-            lbl_nom = tk.Label(
-                entete_carte, text=f"● Cible {i + 1}", font=("Arial", 10, "bold"),
-                fg=COULEURS_CIBLES[i], width=9, anchor="w"
-            )
-            lbl_nom.pack(side="left")
-
-            lbl_badge = tk.Label(
-                entete_carte, text="Libre", font=("Consolas", 7, "bold"),
-                width=14, pady=1, anchor="center"
-            )
-            lbl_badge.pack(side="left", padx=6)
-
-            lbl_hits = tk.Label(
-                entete_carte, text="Trames : 00000", font=("Consolas", 7, "bold"),
-                width=15, anchor="w"
-            )
-            lbl_hits.pack(side="left", padx=4)
-
-            lbl_brut = tk.Label(
-                entete_carte, text="X:0000 Y:0000 V:0000 G:0000", font=("Consolas", 7),
-                width=27, anchor="e"
-            )
-            lbl_brut.pack(side="right")
-
-            # Ligne 1 : Coordonnée X, Distance radiale, Vitesse
-            lbl_x = tk.Label(carte, text="X     :    —  mm", font=("Consolas", 9, "bold"), anchor="w")
-            lbl_x.grid(row=1, column=0, sticky="w")
-
-            lbl_dist = tk.Label(
-                carte, text="Dist  :  —   m ( —  cm)", font=("Consolas", 9, "bold"), anchor="w"
-            )
-            lbl_dist.grid(row=1, column=1, sticky="w")
-
-            lbl_vit = tk.Label(
-                carte, text="Vit :    —  cm/s (  —  m/s)", font=("Consolas", 9, "bold"), anchor="w"
-            )
-            lbl_vit.grid(row=1, column=2, sticky="w")
-
-            # Ligne 2 : Coordonnée Y, Angle azimut, Sens
-            lbl_y = tk.Label(carte, text="Y     :    —  mm", font=("Consolas", 9), anchor="w")
-            lbl_y.grid(row=2, column=0, sticky="w")
-
-            lbl_angle = tk.Label(carte, text="Angle :    —  °", font=("Consolas", 9), anchor="w")
-            lbl_angle.grid(row=2, column=1, sticky="w")
-
-            lbl_sens = tk.Label(carte, text="Sens: En attente", font=("Consolas", 9), anchor="w")
-            lbl_sens.grid(row=2, column=2, sticky="w")
-
-            # Ligne 3 : Jauge visuelle de distance (0 à 6 m) + résolution gate FFT
-            ligne_bas = tk.Frame(carte)
-            ligne_bas.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(3, 0))
-
-            lbl_res = tk.Label(
-                ligne_bas, text="Gate FFT :  —  mm", font=("Consolas", 7), width=17, anchor="e"
-            )
-            lbl_res.pack(side="right", padx=(8, 0))
-
-            canvas_jauge = tk.Canvas(ligne_bas, height=10, highlightthickness=0)
-            canvas_jauge.pack(side="left", fill="x", expand=True)
-            canvas_jauge.bind(
-                "<Configure>", lambda e, idx=i: self._dessiner_jauge_distance(idx)
-            )
-
-            self.cartes_cibles.append(
-                {
-                    "carte": carte,
-                    "entete": entete_carte,
-                    "ligne_bas": ligne_bas,
-                    "nom": lbl_nom,
-                    "badge": lbl_badge,
-                    "hits": lbl_hits,
-                    "brut": lbl_brut,
-                    "x": lbl_x,
-                    "y": lbl_y,
-                    "dist": lbl_dist,
-                    "angle": lbl_angle,
-                    "vit": lbl_vit,
-                    "sens": lbl_sens,
-                    "res": lbl_res,
-                    "jauge": canvas_jauge,
-                }
-            )
-
-    def _on_resize_radar(self, event):
-        if (event.width, event.height) != self._geom_radar[3:]:
-            self._dessiner_grille_radar()
-            self._dessiner_cibles_radar()
-
-    def _on_changement_orientation(self):
-        for hist in self.historique_positions:
-            hist.clear()
-        self._dessiner_grille_radar()
-        if self._derniere_trame is not None:
-            self._traiter_trame(
-                self._derniere_trame, source=self._derniere_source, incrementer=False
-            )
-        else:
-            self._dessiner_cibles_radar()
-
-    def _on_changement_filtres(self):
-        for hist in self.historique_positions:
-            hist.clear()
-        if self._derniere_trame is not None:
-            self._traiter_trame(
-                self._derniere_trame, source=self._derniere_source, incrementer=False
-            )
-
-    # ==========================================================================
-    # Rendu radar 2D bicouche (grille statique cachée + calque cibles 10 Hz)
-    # ==========================================================================
-    def _dessiner_grille_radar(self):
-        c = self.canvas_radar
-        t = self.theme
-        c.delete("grille")
-
-        w = max(c.winfo_width(), 160)
-        h = max(c.winfo_height(), 160)
-        c.configure(bg=t["radar_fond"])
-
-        marge_bas = 28
-        marge_haut = 24
-        marge_lat = 22
-        cx = w / 2.0
-        cy = h - marge_bas
-
-        sin_60 = math.sin(math.radians(ANGLE_MAX_DEG))
-        rayon_max = min((w - 2 * marge_lat) / (2.0 * sin_60), h - marge_bas - marge_haut)
-        self._geom_radar = (cx, cy, rayon_max, w, h)
-        if rayon_max <= 25:
-            return
-
-        # Secteur nominal (-60° à +60°)
-        c.create_arc(
-            cx - rayon_max,
-            cy - rayon_max,
-            cx + rayon_max,
-            cy + rayon_max,
-            start=90 - ANGLE_MAX_DEG,
-            extent=2 * ANGLE_MAX_DEG,
-            style="pieslice",
-            fill=t["panneau"],
-            outline=t["radar_axe"],
-            width=1.5,
-            tags="grille",
-        )
-
-        # Zone proche (< 0,75 m) grisée pour matérialiser la distance minimale du datasheet
-        r_min = rayon_max * (PORTEE_MIN_M / PORTEE_MAX_M)
-        c.create_arc(
-            cx - r_min,
-            cy - r_min,
-            cx + r_min,
-            cy + r_min,
-            start=90 - ANGLE_MAX_DEG,
-            extent=2 * ANGLE_MAX_DEG,
-            style="pieslice",
-            fill=t["radar_mort"],
-            outline=t["radar_axe"],
-            dash=(2, 2),
-            width=1,
-            tags="grille",
-        )
-
-        # Arcs de portée (1 m à 6 m)
-        ang_bord = math.radians(ANGLE_MAX_DEG)
-        for m in range(1, 7):
-            r = rayon_max * (m / PORTEE_MAX_M)
-            c.create_arc(
-                cx - r,
-                cy - r,
-                cx + r,
-                cy + r,
-                start=90 - ANGLE_MAX_DEG,
-                extent=2 * ANGLE_MAX_DEG,
-                style="arc",
-                outline=t["radar_grille"] if m < 6 else t["radar_axe"],
-                dash=(3, 3) if m < 6 else (),
-                width=1,
-                tags="grille",
-            )
-            lx = cx + r * math.sin(ang_bord) + 4
-            ly = cy - r * math.cos(ang_bord)
-            c.create_text(
-                lx, ly, text=f"{m}m", fill=t["secondaire"], font=("Consolas", 7),
-                anchor="w", tags="grille"
-            )
-
-        # Rayons d'angle (-60°, -30°, 0°, +30°, +60°)
-        for ang in (-60, -30, 0, 30, 60):
-            rad = math.radians(ang)
-            ex = cx + rayon_max * math.sin(rad)
-            ey = cy - rayon_max * math.cos(rad)
-            c.create_line(
-                cx,
-                cy,
-                ex,
-                ey,
-                fill=t["radar_axe"] if ang == 0 else t["radar_grille"],
-                dash=() if ang == 0 else (2, 3),
-                tags="grille",
-            )
-            tx = cx + (rayon_max + 12) * math.sin(rad)
-            ty = cy - (rayon_max + 12) * math.cos(rad)
-            lbl_ang = "+Y (0°)" if ang == 0 else f"{ang:+d}°"
-            c.create_text(
-                tx,
-                ty,
-                text=lbl_ang,
-                fill=t["secondaire"],
-                font=("Consolas", 7, "bold" if ang == 0 else "normal"),
-                tags="grille",
-            )
-
-        # Légendes d'axes physiques selon l'orientation du module
-        demi_largeur = rayon_max * sin_60
-        if self.var_face_a_moi.get():
-            txt_gauche, txt_droite = "GAUCHE (Miroir)", "DROITE (Miroir)"
-        else:
-            txt_gauche, txt_droite = "GAUCHE (-X)", "DROITE (+X)"
-
-        c.create_text(
-            cx - demi_largeur, cy + 12, text=txt_gauche, fill=t["secondaire"],
-            font=("Consolas", 7, "bold"), anchor="w", tags="grille"
-        )
-        c.create_text(
-            cx + demi_largeur, cy + 12, text=txt_droite, fill=t["secondaire"],
-            font=("Consolas", 7, "bold"), anchor="e", tags="grille"
-        )
-        c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill=t["accent"], outline="", tags="grille")
-        c.create_text(
-            cx, cy + 12, text="HLK-LD2450", fill=t["accent"],
-            font=("Consolas", 7, "bold"), tags="grille"
-        )
-
-    def _dessiner_cibles_radar(self):
-        c = self.canvas_radar
-        t = self.theme
-        c.delete("cibles")
-
-        cx, cy, rayon_max, _, _ = self._geom_radar
-        if rayon_max <= 25:
-            return
-
-        px_par_m = rayon_max / PORTEE_MAX_M
-        for i in range(3):
-            couleur = COULEURS_CIBLES[i]
-            pts = list(self.historique_positions[i])
-            if len(pts) >= 2:
-                coords_ligne = []
-                for xm, ym in pts:
-                    coords_ligne.extend([cx + xm * px_par_m, cy - ym * px_par_m])
-                c.create_line(*coords_ligne, fill=couleur, width=1.5, tags="cibles")
-
-            cible = self.cibles_affichees[i]
-            if cible is None or cible.get("masquee", False):
+            import serial
+            from serial.tools import list_ports
+        except ImportError:
+            self.info_materiel = "Simulé (pyserial absent)"
+            return False
+
+        est_windows = sys.platform.startswith("win")
+        candidats: list[str] = []
+        for p in list_ports.comports():
+            if not est_windows and p.device.startswith("/dev/ttyS") and (not p.hwid or p.hwid == "n/a"):
                 continue
+            desc = (p.description or "").upper()
+            if p.vid in PUCES_USB_TTL or any(k in desc for k in ("CH34", "CP210", "FTDI", "USB", "ACM", "AMA")):
+                candidats.insert(0, p.device)
+            else:
+                candidats.append(p.device)
 
-            r_affiche_m = min(cible["dist_m"], PORTEE_MAX_M)
-            ang_affiche_rad = math.radians(
-                max(-ANGLE_MAX_DEG, min(ANGLE_MAX_DEG, cible["angle_aff"]))
-            )
-            px = cx + (r_affiche_m * math.sin(ang_affiche_rad)) * px_par_m
-            py = cy - (r_affiche_m * math.cos(ang_affiche_rad)) * px_par_m
+        for port in candidats:
+            for baud_str in BAUDRATES_SUPPORTES:
+                baud = int(baud_str)
+                try:
+                    ser = serial.Serial(
+                        port=port,
+                        baudrate=baud,
+                        bytesize=serial.EIGHTBITS,
+                        parity=serial.PARITY_NONE,
+                        stopbits=serial.STOPBITS_ONE,
+                        timeout=0.03,
+                    )
+                    try:
+                        ser.dtr = False
+                        ser.rts = False
+                    except Exception:
+                        pass
+                    ser.reset_input_buffer()
+                    scan = bytearray()
+                    fin = time.monotonic() + 0.25
+                    while time.monotonic() < fin:
+                        data = ser.read(ser.in_waiting or 1)
+                        if data:
+                            scan.extend(data)
+                            idx = scan.find(ENTETE_TRAME)
+                            if idx != -1 and len(scan) - idx >= TAILLE_TRAME:
+                                if scan[idx : idx + TAILLE_TRAME].endswith(FIN_TRAME):
+                                    self._serial = ser
+                                    self._tampon = bytearray(scan[idx:])
+                                    self.connecte = True
+                                    self.port_actif = port
+                                    self.baud_actif = baud
+                                    self.info_materiel = f"LD2450 ({port} • {baud})"
+                                    return True
+                    ser.close()
+                except Exception:
+                    continue
 
-            # Vecteur vitesse radiale (vers le capteur si V < 0, vers l'extérieur si V > 0)
-            v_cm = cible["vit_cm_s"]
-            if v_cm != 0:
-                longueur_vec = max(12.0, min(32.0, abs(v_cm) * 0.35))
-                sens_rad = 1.0 if v_cm > 0 else -1.0
-                vx = px + sens_rad * longueur_vec * math.sin(ang_affiche_rad)
-                vy = py - sens_rad * longueur_vec * math.cos(ang_affiche_rad)
-                c.create_line(
-                    px, py, vx, vy, fill=couleur, width=2, arrow=tk.LAST, tags="cibles"
-                )
+        self.connecte = False
+        self.info_materiel = "Simulé (radar non détecté)"
+        return False
 
-            c.create_oval(
-                px - 8, py - 8, px + 8, py + 8, outline=couleur, width=1.5, tags="cibles"
-            )
-            c.create_oval(
-                px - 4, py - 4, px + 4, py + 4, fill=couleur, outline="white", width=1, tags="cibles"
-            )
-
-            ancre_txt = "e" if px > cx + rayon_max * 0.35 else "w"
-            decal_x = -10 if ancre_txt == "e" else 10
-            c.create_text(
-                px + decal_x,
-                py - 8,
-                text=f"C{i + 1} ({cible['dist_m']:.2f}m, {cible['angle_aff']:+.0f}°)",
-                fill=t["titre"],
-                font=("Consolas", 8, "bold"),
-                anchor=ancre_txt,
-                tags="cibles",
-            )
-
-    def _dessiner_jauge_distance(self, idx: int):
-        jauge = self.cartes_cibles[idx]["jauge"]
-        t = self.theme
-        jauge.delete("all")
-
-        w = max(jauge.winfo_width(), 60)
-        h = max(jauge.winfo_height(), 10)
-        jauge.configure(bg=t["carte"])
-
-        # Barre de fond + zone morte 0..0,75 m
-        jauge.create_rectangle(0, 2, w, h - 2, fill=t["bordure"], outline="")
-        x_min = w * (PORTEE_MIN_M / PORTEE_MAX_M)
-        jauge.create_rectangle(0, 2, x_min, h - 2, fill=t["radar_mort"], outline="")
-
-        for m in range(1, 6):
-            rx = w * (m / PORTEE_MAX_M)
-            jauge.create_line(rx, 1, rx, h - 1, fill=t["carte"], width=1)
-
-        cible = self.cibles_affichees[idx]
-        if cible is not None and not cible.get("masquee", False):
-            ratio = max(0.0, min(1.0, cible["dist_m"] / PORTEE_MAX_M))
-            remplissage = max(6, w * ratio)
-            jauge.create_rectangle(0, 2, remplissage, h - 2, fill=COULEURS_CIBLES[idx], outline="")
-
-    # ==========================================================================
-    # Commandes matérielles (Mode Multi-Cibles 0x0090 & Version Firmware 0x00A0)
-    # ==========================================================================
-    def _envoyer_commande_config(self, commande: bytes, attente_s: float = 0.06) -> bytes:
-        if self._serial is None or not self._serial.is_open:
-            return b""
-        self._serial.reset_input_buffer()
-        self._serial.write(commande)
-        self._serial.flush()
-        time.sleep(attente_s)
-        rep = bytearray()
-        fin = time.monotonic() + 0.12
-        while time.monotonic() < fin:
-            if self._serial.in_waiting > 0:
-                rep.extend(self._serial.read(self._serial.in_waiting))
-                if b"\xFD\xFC\xFB\xFA" in rep and b"\x04\x03\x02\x01" in rep:
-                    break
-            time.sleep(0.01)
-        return bytes(rep)
-
-    def activer_mode_multi_cibles(self):
-        etait_en_continu = self.lecture_continue
-        if etait_en_continu:
-            self.lecture_continue = False
-
-        ok, info = self._assurer_port_ouvert()
-        if not ok:
-            self._maj_statut(f"● {info}", alerte=True)
-            return
-
+    def lire_derniere_trame(self) -> bytes | None:
+        if not self.connecte or self._serial is None:
+            return None
         try:
-            ack_open = self._envoyer_commande_config(CMD_ENABLE_CONFIG)
-            ack_fw = self._envoyer_commande_config(CMD_READ_VERSION)
-            ack_multi = self._envoyer_commande_config(CMD_MULTI_TARGET)
-            ack_query = self._envoyer_commande_config(CMD_QUERY_MODE)
-            ack_close = self._envoyer_commande_config(CMD_END_CONFIG)
+            if self._serial.in_waiting > 0:
+                self._tampon.extend(self._serial.read(self._serial.in_waiting))
+            derniere: bytes | None = None
+            while len(self._tampon) >= TAILLE_TRAME:
+                idx = self._tampon.find(ENTETE_TRAME)
+                if idx == -1:
+                    del self._tampon[:-3]
+                    break
+                if idx > 0:
+                    del self._tampon[:idx]
+                if len(self._tampon) < TAILLE_TRAME:
+                    break
+                if self._tampon[:TAILLE_TRAME].endswith(FIN_TRAME):
+                    derniere = bytes(self._tampon[:TAILLE_TRAME])
+                    del self._tampon[:TAILLE_TRAME]
+                else:
+                    del self._tampon[0]
+            return derniere
+        except Exception:
+            self.fermer()
+            self.info_materiel = "Simulé (connexion radar perdue)"
+            return None
 
+    def activer_multi_cibles(self) -> bool:
+        if not self.connecte or self._serial is None:
+            return False
+        try:
+            for cmd in (CMD_ENABLE_CONFIG, CMD_MULTI_TARGET, CMD_END_CONFIG):
+                self._serial.write(cmd)
+                self._serial.flush()
+                time.sleep(0.05)
             self._serial.reset_input_buffer()
             self._tampon.clear()
+            return True
+        except Exception:
+            return False
 
-            fw_str = LD2450Protocole.parser_version_firmware(ack_fw)
-            info_fw = f" • Firmware {fw_str}" if fw_str else ""
-            multi_ok = b"\x90\x01\x00\x00" in ack_multi or b"\x91\x01\x00\x00\x02\x00" in ack_query
-
-            if multi_ok and (b"\xFF\x01\x00\x00" in ack_open or b"\xFE\x01\x00\x00" in ack_close):
-                self._maj_statut(
-                    f"● Mode Multi-Cibles (3 cibles) confirmé sur {info}{info_fw}.",
-                    alerte=False,
-                )
-            elif len(ack_open) == 0 and len(ack_multi) == 0:
-                self._maj_statut(
-                    f"● Aucun ACK sur {info} (vérifie Rx radar -> TXD). Le LD2450 suit 3 cibles par défaut.",
-                    alerte=True,
-                )
-            else:
-                self._maj_statut(
-                    f"● Configuration multi-cibles envoyée sur {info}{info_fw}.",
-                    alerte=False,
-                )
-        except Exception as err:
-            self._maj_statut(f"● Erreur de configuration : {err}", alerte=True)
-        finally:
-            if etait_en_continu:
-                self.basculer_lecture_continue(forcer_activation=True)
-
-    # ==========================================================================
-    # Acquisition série et détection automatique
-    # ==========================================================================
-    def _demarrage_automatique(self):
-        ports, err_pyserial = lister_ports_serie()
-        self.combo_port["values"] = ports
-
-        if err_pyserial or ports[0] == "Aucun port détecté":
-            self.var_port.set(ports[0])
-            self.charger_exemple(maj_statut=False)
-            msg = err_pyserial or "Aucun adaptateur USB-TTL détecté (mode démonstration actif)."
-            self._maj_statut(f"● {msg}", alerte=True)
-            return
-
-        trouve = self._sonder_ports(ports)
-        if trouve:
-            libelle, baud, trame = trouve
-            self.var_port.set(libelle)
-            self.var_baudrate.set(str(baud))
-            self._traiter_trame(trame, source=f"{extraire_nom_port(libelle)} ({baud} bauds)")
-            self.basculer_lecture_continue(forcer_activation=True)
-            return
-
-        self.var_port.set(ports[0])
-        self.basculer_lecture_continue(forcer_activation=True)
-
-    def actualiser_ports(self):
-        ports, err_pyserial = lister_ports_serie()
-        self.combo_port["values"] = ports
-        self.var_port.set(ports[0])
-
-        if err_pyserial:
-            self._maj_statut(f"● Erreur : {err_pyserial}", alerte=True)
-        elif ports[0] == "Aucun port détecté":
-            self._maj_statut("● Aucun port USB-TTL détecté.", alerte=True)
-        else:
-            self._maj_statut(f"● Port sélectionné : {ports[0]}", alerte=False)
-
-    def _on_changement_parametres(self):
-        self._fermer_port()
-        self._tampon.clear()
-        self._historique_temps.clear()
-        for hist in self.historique_positions:
-            hist.clear()
-        if self.lecture_continue:
-            self.basculer_lecture_continue(forcer_activation=True)
-
-    def _assurer_port_ouvert(self) -> tuple[bool, str]:
-        selection = self.var_port.get().strip()
-        if not selection or selection in ("Aucun port détecté", "pyserial non installé"):
-            return False, "Aucun port série valide sélectionné."
-
-        port_demande = extraire_nom_port(selection)
-        baud_demande = self.baudrate_actif
-
-        if (
-            self._serial is not None
-            and self._serial.is_open
-            and self._serial.port == port_demande
-            and self._serial.baudrate == baud_demande
-        ):
-            return True, port_demande
-
-        self._fermer_port()
-        try:
-            self._serial = ouvrir_liaison_serie(port_demande, baud_demande)
-            self._tampon.clear()
-            self.compteur_octets = 0
-            return True, port_demande
-        except Exception as err:
-            self._serial = None
-            return False, f"Impossible d'ouvrir {port_demande} ({baud_demande} bauds) : {err}"
-
-    def _fermer_port(self):
+    def fermer(self):
         if self._serial is not None:
             try:
                 if self._serial.is_open:
@@ -1048,424 +422,836 @@ class IHMTramesLD2450:
             except Exception:
                 pass
             self._serial = None
+        self.connecte = False
 
-    def _extraire_trames_tampon(self) -> list[bytes]:
-        trames: list[bytes] = []
-        while len(self._tampon) >= TAILLE_TRAME:
-            idx = self._tampon.find(ENTETE_TRAME)
-            if idx == -1:
-                del self._tampon[:-3]
-                break
-            if idx > 0:
-                del self._tampon[:idx]
-            if len(self._tampon) < TAILLE_TRAME:
-                break
-            if self._tampon[:TAILLE_TRAME].endswith(FIN_TRAME):
-                trames.append(bytes(self._tampon[:TAILLE_TRAME]))
-                del self._tampon[:TAILLE_TRAME]
-            else:
-                del self._tampon[0]
-        return trames
 
-    def _sonder_ports(self, ports: list[str]) -> tuple[str, int, bytes] | None:
-        for libelle in ports:
-            nom_port = extraire_nom_port(libelle)
-            for baud_str in BAUDRATES_SUPPORTES:
-                baud = int(baud_str)
-                try:
-                    ser = ouvrir_liaison_serie(nom_port, baud)
-                    tampon_scan = bytearray()
-                    fin_ecoute = time.monotonic() + 0.25
-                    try:
-                        while time.monotonic() < fin_ecoute:
-                            donnees = ser.read(ser.in_waiting or 1)
-                            if donnees:
-                                tampon_scan.extend(donnees)
-                                idx = tampon_scan.find(ENTETE_TRAME)
-                                if idx != -1 and len(tampon_scan) - idx >= TAILLE_TRAME:
-                                    candidate = bytes(tampon_scan[idx : idx + TAILLE_TRAME])
-                                    if candidate.endswith(FIN_TRAME):
-                                        return libelle, baud, candidate
-                    finally:
-                        ser.close()
-                except Exception:
-                    continue
-        return None
+# ==============================================================================
+# Modèle Cible 3D (Repère fixe de la pièce)
+# ==============================================================================
+class Cible3D:
+    """Représente une cible dans le repère fixe de la pièce (X, Y, Z en mètres).
+    - X : gauche (< 0) / droite (> 0)
+    - Y : profondeur devant le support du radar (> 0 = devant, < 0 = derrière)
+    - Z : hauteur verticale (-3 m à +3 m)
+    """
 
-    def detecter_radar_action(self):
-        if self.lecture_continue:
-            self.basculer_lecture_continue(forcer_activation=False)
-        self._fermer_port()
+    def __init__(self, id_cible: str, couleur: str, x_m: float = 0.0, y_m: float = 2.0, z_m: float = 0.0):
+        self.id_cible = id_cible
+        self.couleur = couleur
+        self.x_m = x_m
+        self.y_m = y_m
+        self.z_m = z_m
+        self.vx_m_s = 0.0
+        self.vy_m_s = 0.0
+        self.vz_m_s = 0.0
+        self.detectee = False
+        self.distance_3d = math.hypot(x_m, y_m, z_m)
+        self.vitesse_m_s = 0.0
+        self.trace: deque[tuple[float, float]] = deque(maxlen=18)
 
-        ports, err_pyserial = lister_ports_serie()
-        self.combo_port["values"] = ports
-        if err_pyserial or ports[0] == "Aucun port détecté":
-            self.var_port.set(ports[0])
-            self._maj_statut(f"● {err_pyserial or 'Aucun port série détecté.'}", alerte=True)
+    def initialiser_aleatoire(self):
+        """Place la cible aléatoirement dans le volume balayable par le radar (-140°..+140°, 1..5 m)."""
+        dist_h = random.uniform(1.1, PORTEE_MAX_M - 0.5)
+        azimut_rad = math.radians(random.uniform(-135.0, 135.0))
+        self.x_m = dist_h * math.sin(azimut_rad)
+        self.y_m = dist_h * math.cos(azimut_rad)
+        self.z_m = random.uniform(-1.8, 1.8)
+
+        # Vitesse douce et réaliste dans la pièce (~0,25 à 0,55 m/s)
+        cap = random.uniform(0.0, 2.0 * math.pi)
+        v_horiz = random.uniform(0.20, 0.50)
+        self.vx_m_s = v_horiz * math.cos(cap)
+        self.vy_m_s = v_horiz * math.sin(cap)
+        self.vz_m_s = random.uniform(-0.12, 0.12)
+        self.distance_3d = math.hypot(self.x_m, self.y_m, self.z_m)
+        self.vitesse_m_s = math.hypot(self.vx_m_s, self.vy_m_s, self.vz_m_s)
+        self.trace.clear()
+
+    def avancer_simulation(self, dt: float):
+        """Déplace la cible dans le repère de la pièce avec rebond doux sur les limites."""
+        nx = self.x_m + self.vx_m_s * dt
+        ny = self.y_m + self.vy_m_s * dt
+        nz = self.z_m + self.vz_m_s * dt
+
+        dist_h = math.hypot(nx, ny)
+        if dist_h < 0.9 or dist_h > PORTEE_MAX_M - 0.3:
+            self.vx_m_s = -self.vx_m_s
+            self.vy_m_s = -self.vy_m_s
+        else:
+            self.x_m, self.y_m = nx, ny
+
+        if nz < -2.4 or nz > 2.4:
+            self.vz_m_s = -self.vz_m_s
+        else:
+            self.z_m = nz
+
+        self.distance_3d = math.hypot(self.x_m, self.y_m, self.z_m)
+        self.vitesse_m_s = math.hypot(self.vx_m_s, self.vy_m_s, self.vz_m_s)
+
+    def projeter_dans_cone_radar(self, pan_deg: float, tilt_deg: float, inverser_x: bool) -> dict | None:
+        """Calcule la mesure locale vue par le capteur orienté à (pan_deg, tilt_deg).
+        Renvoie None si la cible est hors du cône de 120° (±60° H, ±35° V) ou hors portée.
+        """
+        dist_h = math.hypot(self.x_m, self.y_m)
+        if dist_h < 1e-4:
+            return None
+
+        azimut_monde_deg = math.degrees(math.atan2(self.x_m, self.y_m))
+        angle_local_h = normaliser_angle_deg(azimut_monde_deg - pan_deg)
+
+        elev_monde_deg = math.degrees(math.atan2(self.z_m, dist_h))
+        angle_local_v = elev_monde_deg - tilt_deg
+
+        dist_3d = math.hypot(dist_h, self.z_m)
+        dans_cone = (
+            abs(angle_local_h) <= DEMI_CONE_H_DEG
+            and abs(angle_local_v) <= DEMI_CONE_V_DEG
+            and PORTEE_MIN_M <= dist_3d <= PORTEE_MAX_M
+        )
+        self.detectee = dans_cone
+        if not dans_cone:
+            return None
+
+        self.trace.append((self.x_m, self.y_m))
+
+        # Coordonnées locales vues dans le plan du capteur
+        r_capteur_mm = dist_3d * 1000.0
+        signe_x = -1 if inverser_x else 1
+        x_local_mm = signe_x * r_capteur_mm * math.sin(math.radians(angle_local_h))
+        y_local_mm = r_capteur_mm * math.cos(math.radians(angle_local_h))
+
+        # Vitesse radiale le long de la ligne de visée
+        ux, uy, uz = self.x_m / dist_3d, self.y_m / dist_3d, self.z_m / dist_3d
+        vit_radiale_cm_s = (self.vx_m_s * ux + self.vy_m_s * uy + self.vz_m_s * uz) * 100.0
+
+        return {
+            "x_mm": round(x_local_mm),
+            "y_mm": round(y_local_mm),
+            "vit_cm_s": round(vit_radiale_cm_s),
+            "gate_mm": 360,
+        }
+
+    def mettre_a_jour_depuis_radar_reel(
+        self, mesure_locale: dict | None, pan_deg: float, tilt_deg: float, inverser_x: bool
+    ):
+        """Convertit une mesure locale du vrai LD2450 en coordonnées fixes de la pièce (X, Y, Z)."""
+        if mesure_locale is None:
+            self.detectee = False
             return
 
-        trouve = self._sonder_ports(ports)
-        if trouve:
-            libelle, baud, trame = trouve
-            self.var_port.set(libelle)
-            self.var_baudrate.set(str(baud))
-            for hist in self.historique_positions:
-                hist.clear()
-            self._traiter_trame(trame, source=f"{extraire_nom_port(libelle)} ({baud} bauds)")
-            self.basculer_lecture_continue(forcer_activation=True)
-        else:
-            self.var_port.set(ports[0])
-            self._maj_statut(
-                f"● Carte {ports[0]} détectée, mais aucune trame AA FF 03 00 reçue.",
-                alerte=True,
-            )
+        signe_x = -1 if inverser_x else 1
+        x_corr_mm = mesure_locale["x_mm"] * signe_x
+        y_corr_mm = mesure_locale["y_mm"]
 
-    def lire_une_trame_action(self):
-        if self.lecture_continue:
-            self.basculer_lecture_continue(forcer_activation=False)
+        r_capteur_m = math.hypot(x_corr_mm, y_corr_mm) / 1000.0
+        angle_local_h = math.degrees(math.atan2(x_corr_mm, y_corr_mm))
 
-        ok, info = self._assurer_port_ouvert()
-        if not ok:
-            self._maj_statut(f"● {info}", alerte=True)
-            return
+        # Angle absolu dans la pièce = angle du moteur Pan + angle local détecté par le radar
+        azimut_monde_rad = math.radians(pan_deg + angle_local_h)
+        tilt_rad = math.radians(tilt_deg)
 
-        self._serial.reset_input_buffer()
-        self._tampon.clear()
+        dist_h_monde = r_capteur_m * math.cos(tilt_rad)
+        self.x_m = dist_h_monde * math.sin(azimut_monde_rad)
+        self.y_m = dist_h_monde * math.cos(azimut_monde_rad)
+        self.z_m = clamp(r_capteur_m * math.sin(tilt_rad), Z_MIN_M, Z_MAX_M)
+        self.distance_3d = r_capteur_m
+        self.vitesse_m_s = abs(mesure_locale["vit_cm_s"]) / 100.0
+        self.detectee = True
+        self.trace.append((self.x_m, self.y_m))
 
-        octets_recus = 0
-        limite = time.monotonic() + 0.35
-        while time.monotonic() < limite:
-            donnees = self._serial.read(self._serial.in_waiting or 1)
-            if donnees:
-                octets_recus += len(donnees)
-                self.compteur_octets += len(donnees)
-                self._tampon.extend(donnees)
-                trames = self._extraire_trames_tampon()
-                if trames:
-                    derniere = trames[-1]
-                    self._traiter_trame(
-                        derniere, source=f"{info} ({self.baudrate_actif} bauds)"
-                    )
-                    nb_actives = sum(
-                        1 for c in self.cibles_affichees if c is not None and not c.get("masquee")
-                    )
-                    self._maj_statut(
-                        f"● Radar HLK-LD2450 connecté sur {info} ({self.baudrate_actif} bauds) — {nb_actives}/3 cible(s)",
-                        alerte=False,
-                    )
-                    return
 
-        if octets_recus == 0:
-            self._maj_statut(
-                f"● Port {info} ouvert ({self.baudrate_actif} bauds), mais 0 octet reçu du radar.",
-                alerte=True,
-            )
-        else:
-            self._maj_statut(
-                f"● {octets_recus} octets reçus sur {info} sans en-tête valide — essaie l'autre baudrate.",
-                alerte=True,
-            )
+# ==============================================================================
+# Fenêtre secondaire : Coordonnées Cartésiennes, Trame & Plan Vertical (x, z)
+# ==============================================================================
+class VueCoordonnees(tk.Toplevel):
+    """Fenêtre secondaire synchronisée : tableau cartésien, trame 30 octets et coupe verticale (x, z)."""
 
-    def basculer_lecture_continue(self, forcer_activation: bool | None = None):
-        nouvel_etat = (not self.lecture_continue) if forcer_activation is None else forcer_activation
-        self.lecture_continue = nouvel_etat
+    def __init__(self, parent: tk.Tk, cibles: list[Cible3D], theme: dict):
+        super().__init__(parent)
+        self.title("Coordonnées Cartésiennes, Trame & Plan Vertical (x, z)")
+        self.cibles = cibles
+        self.theme = theme
+        self.trame_hex = "AA FF 03 00 " + "00 " * 24 + "55 CC"
+        self.pan_deg = 0.0
+        self.tilt_deg = 0.0
+
+        self.canvas = tk.Canvas(self, bg=theme["panneau"], highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.dessiner())
+
+        ecran_w = self.winfo_screenwidth()
+        ecran_h = self.winfo_screenheight()
+        w = min(REF_TABLEAU[0], ecran_w)
+        h = min(REF_TABLEAU[1], ecran_h)
+        self.geometry(f"{w}x{h}+{max(0, ecran_w - w)}+0")
+        self.minsize(min(MIN_TABLEAU[0], ecran_w), min(MIN_TABLEAU[1], ecran_h))
+
+    def actualiser(self, trame_bytes: bytes, pan_deg: float, tilt_deg: float):
+        self.trame_hex = " ".join(f"{b:02X}" for b in trame_bytes)
+        self.pan_deg = pan_deg
+        self.tilt_deg = tilt_deg
+        self.dessiner()
+
+    def dessiner(self):
         t = self.theme
+        self.configure(bg=t["panneau"])
+        self.canvas.configure(bg=t["panneau"])
+        self.canvas.delete("all")
 
-        if self.lecture_continue:
-            ok, info = self._assurer_port_ouvert()
-            if not ok:
-                self.lecture_continue = False
-                self.btn_continu.configure(text="⟳ Temps réel", bg=t["bouton_alt"])
-                self._maj_statut(f"● {info}", alerte=True)
-                return
-            self._dernier_temps_trame = time.monotonic()
-            self._historique_temps.clear()
-            self._alerte_perte_affichee = False
-            self.btn_continu.configure(text="■ Arrêter", bg=t["bouton_stop"])
-            self._maj_statut(
-                f"● Acquisition temps réel active sur {info} ({self.baudrate_actif} bauds)...",
-                alerte=False,
-            )
-            self._boucle_temps_reel()
-        else:
-            self.btn_continu.configure(text="⟳ Temps réel", bg=t["bouton_alt"])
-            self._maj_statut("● Lecture temps réel en pause", alerte=True)
-
-    def _boucle_temps_reel(self):
-        if not self.lecture_continue or self._serial is None:
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 10 or h < 10:
             return
-        try:
-            maintenant = time.monotonic()
-            if self._serial.in_waiting > 0:
-                donnees = self._serial.read(self._serial.in_waiting)
-                self.compteur_octets += len(donnees)
-                self._tampon.extend(donnees)
-                trames = self._extraire_trames_tampon()
+        e = facteur_echelle(w, h, REF_TABLEAU)
+        h_tab = h * PART_TABLEAU
+        h_trame = 24 * e
 
-                if trames:
-                    for _ in trames:
-                        self._historique_temps.append(maintenant)
-                    self._dernier_temps_trame = maintenant
-                    self._alerte_perte_affichee = False
+        self._dessiner_tableau(w, h_tab, e)
+        self.canvas.create_line(0, h_tab, w, h_tab, fill=t["bordure"])
 
-                    derniere = trames[-1]
-                    cadence = self._calculer_cadence_hz()
-                    self._traiter_trame(
-                        derniere,
-                        source=f"{self._serial.port} ({self._serial.baudrate} bauds • {cadence:4.1f} Hz)",
-                    )
-                    nb_actives = sum(
-                        1 for c in self.cibles_affichees if c is not None and not c.get("masquee")
-                    )
-                    self._maj_statut(
-                        f"● Radar HLK-LD2450 actif sur {self._serial.port} "
-                        f"({self._serial.baudrate} bauds • {cadence:4.1f} Hz) — {nb_actives}/3 cible(s)",
-                        alerte=False,
-                    )
-                elif self.compteur_trames == 0 and self.compteur_octets >= 60:
-                    self._maj_statut(
-                        f"● Flux reçu sur {self._serial.port} sans en-tête AA FF 03 00 — change le baudrate.",
-                        alerte=True,
-                    )
-            elif (
-                self._dernier_temps_trame is not None
-                and (maintenant - self._dernier_temps_trame) > DELAI_PERTE_SIGNAL_S
-                and not self._alerte_perte_affichee
-            ):
-                self._alerte_perte_affichee = True
-                self._maj_statut(
-                    f"● Port {self._serial.port} ouvert, en attente de trames du radar...",
-                    alerte=True,
+        # Bandeau de trame binaire correspondante (30 octets)
+        self.canvas.create_text(
+            10 * e,
+            h_tab + h_trame / 2,
+            text=f"Trame : {self.trame_hex}",
+            anchor="w",
+            fill=t["traits"],
+            font=("Consolas", max(6, round(7 * e)), "bold"),
+        )
+        y_plan = h_tab + h_trame
+        self.canvas.create_line(0, y_plan, w, y_plan, fill=t["bordure"])
+        self._dessiner_plan_vertical(0, y_plan, w, h, e)
+
+    def _dessiner_tableau(self, w: float, h_tableau: float, e: float):
+        t = self.theme
+        h_entete = h_tableau * 0.30
+        entetes = ["Cible", "x [mm]", "y [mm]", "z [mm]", "Dist. [m]", "Vit. [m/s]", "Cône 120°"]
+        for col, texte in enumerate(entetes):
+            self.canvas.create_text(
+                w * COLONNES_TABLEAU[col],
+                h_entete / 2,
+                text=texte,
+                anchor="w",
+                fill=t["titre"],
+                font=police(8, e, True),
+            )
+
+        h_ligne = (h_tableau - h_entete) / len(self.cibles)
+        for idx, c in enumerate(self.cibles):
+            y = h_entete + h_ligne * (idx + 0.5)
+            etat = "Détectée" if c.detectee else "Hors cône"
+            valeurs = [
+                c.id_cible,
+                f"{round(c.x_m * 1000):+d}",
+                f"{round(c.y_m * 1000):+d}",
+                f"{round(c.z_m * 1000):+d}",
+                f"{c.distance_3d:.2f}",
+                f"{c.vitesse_m_s:.2f}",
+                etat,
+            ]
+            for col, val in enumerate(valeurs):
+                couleur_txt = c.couleur if col == 0 else (t["graduations"] if (col == 6 and c.detectee) else t["texte"])
+                self.canvas.create_text(
+                    w * COLONNES_TABLEAU[col],
+                    y,
+                    text=str(val),
+                    anchor="w",
+                    fill=couleur_txt,
+                    font=police(8, e, col in (0, 6)),
                 )
-        except Exception as err:
-            self.lecture_continue = False
-            self.btn_continu.configure(text="⟳ Temps réel", bg=self.theme["bouton_alt"])
-            self._maj_statut(f"● Connexion série perdue : {err}", alerte=True)
-            return
 
-        self.fenetre.after(25, self._boucle_temps_reel)
+    def _dessiner_plan_vertical(self, x0: float, y0: float, x1: float, y1: float, e: float):
+        t = self.theme
+        zx0, zx1, zy0, zy1 = x0 + 30 * e, x1 - 18 * e, y0 + 28 * e, y1 - 16 * e
+        cx, cy, trait = (zx0 + zx1) / 2, (zy0 + zy1) / 2, epaisseur(e)
+        px_x = max((zx1 - zx0) / (2 * PORTEE_MAX_M), 0.01)
+        px_z = max((zy1 - zy0) / (Z_MAX_M - Z_MIN_M), 0.01)
 
-    def _calculer_cadence_hz(self) -> float:
-        if len(self._historique_temps) < 2:
-            return 0.0
-        duree = self._historique_temps[-1] - self._historique_temps[0]
-        return ((len(self._historique_temps) - 1) / duree) if duree > 0 else 0.0
-
-    def charger_exemple(self, maj_statut: bool = True):
-        if self.lecture_continue:
-            self.basculer_lecture_continue(forcer_activation=False)
-        for hist in self.historique_positions:
-            hist.clear()
-        nom_ex, trame = TRAMES_EXEMPLES[self.index_exemple]
-        self.index_exemple = (self.index_exemple + 1) % len(TRAMES_EXEMPLES)
-        if maj_statut:
-            self._maj_statut("● Mode démonstration (trame officielle datasheet)", alerte=True)
-        self._traiter_trame(trame, source=nom_ex)
-
-    # ==========================================================================
-    # Mise à jour visuelle cohérente des 3 étapes
-    # ==========================================================================
-    def _traiter_trame(self, trame: bytes, source: str, incrementer: bool = True):
-        self._derniere_trame = trame
-        self._derniere_source = source
-        if incrementer:
-            self.compteur_trames += 1
-        heure = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-
-        verdict = "Valide" if (trame.startswith(ENTETE_TRAME) and trame.endswith(FIN_TRAME)) else "Invalide"
-        self.lbl_info_lecture.config(
-            text=(
-                f"Source : {source:<28} | Heure : {heure} | "
-                f"Trames : {self.compteur_trames:05d} ({self.compteur_octets:07d} octets) | {verdict}"
-            )
+        self.canvas.create_text(
+            x0 + 10 * e,
+            y0 + 7 * e,
+            anchor="nw",
+            fill=t["titre"],
+            text=f"Plan vertical (x, z) — Inclinaison Tilt : {self.tilt_deg:+.0f}°",
+            font=police(8, e, True),
         )
 
-        for idx, octet in enumerate(trame):
-            self.labels_octets[idx].config(
-                text=f"{octet:02X}",
-                bg=self._couleur_octet(idx, trame),
+        # Axes x et z
+        self.canvas.create_line(zx0, cy, zx1, cy, fill=t["titre"], width=trait)
+        self.canvas.create_line(cx, zy0, cx, zy1, fill=t["traits"], width=trait)
+        self.canvas.create_text(cx - 5 * e, cy + 4 * e, text="0", anchor="ne", fill=t["texte"], font=police(7, e))
+
+        for k in range(-int(PORTEE_MAX_M), int(PORTEE_MAX_M) + 1):
+            x = cx + k * px_x
+            self.canvas.create_line(x, cy - 3 * e, x, cy + 3 * e, fill=t["traits"])
+            if k != 0:
+                self.canvas.create_text(x, cy + 5 * e, text=str(k), anchor="n", fill=t["texte"], font=police(7, e))
+
+        for k in range(int(Z_MIN_M), int(Z_MAX_M) + 1):
+            if k == 0:
+                continue
+            y = cy - k * px_z
+            self.canvas.create_line(cx - 3 * e, y, cx + 3 * e, y, fill=t["traits"])
+            self.canvas.create_text(cx - 5 * e, y, text=f"{k}m", anchor="e", fill=t["texte"], font=police(7, e))
+
+        self.canvas.create_text(zx1, cy - 5 * e, text="x [m]", anchor="se", fill=t["titre"], font=police(7, e, True))
+        self.canvas.create_text(cx + 5 * e, zy0, text="z [m]", anchor="nw", fill=t["titre"], font=police(7, e, True))
+
+        r_cible = max(4.0, 5.5 * e)
+        for c in self.cibles:
+            px = cx + clamp(c.x_m, -PORTEE_MAX_M, PORTEE_MAX_M) * px_x
+            py = cy - clamp(c.z_m, Z_MIN_M, Z_MAX_M) * px_z
+            remplissage = c.couleur if c.detectee else t["panneau"]
+            self.canvas.create_oval(
+                px - r_cible, py - r_cible, px + r_cible, py + r_cible,
+                fill=remplissage, outline=c.couleur, width=trait
+            )
+            self.canvas.create_text(
+                px + 7 * e, py - 5 * e, text=c.id_cible, anchor="sw",
+                fill=c.couleur, font=police(7, e, True)
             )
 
-        t = self.theme
-        signe_x = -1 if self.var_face_a_moi.get() else 1
-        filtrer_proche = self.var_filtre_proche.get()
-        masquer_fixes = self.var_masquer_fixes.get()
 
-        cibles_decodees = LD2450Protocole.decoder_trame(trame)
-        preparees: list[dict | None] = []
-        nb_visibles = 0
+# ==============================================================================
+# Fenêtre principale : Pupitre Radar 360° + Cône 120° + Moteurs Pan/Tilt
+# ==============================================================================
+class InterfaceRadar:
+    """Pupitre principal : vue horizontale 360° avec cône 120° orientable, trame 30 octets et panneaux."""
 
-        for i, info in enumerate(cibles_decodees):
-            ui = self.cartes_cibles[i]
-            if info is None:
-                self.historique_positions[i].clear()
-                preparees.append(None)
-                ui["badge"].config(text="Libre", bg=t["bordure"], fg=t["secondaire"])
-                ui["hits"].config(text=f"Trames : {self.compteurs_cibles[i]:05d}", fg=t["secondaire"])
-                ui["brut"].config(text="X:0000 Y:0000 V:0000 G:0000", fg=t["secondaire"])
-                ui["x"].config(text="X     :    —  mm", fg=t["secondaire"])
-                ui["y"].config(text="Y     :    —  mm", fg=t["secondaire"])
-                ui["dist"].config(text="Dist  :  —   m ( —  cm)", fg=t["secondaire"])
-                ui["angle"].config(text="Angle :    —  °", fg=t["secondaire"])
-                ui["vit"].config(text="Vit :    —  cm/s (  —  m/s)", fg=t["secondaire"])
-                ui["sens"].config(text="Sens: En attente", fg=t["secondaire"])
-                ui["res"].config(text="Gate FFT :  —  mm", fg=t["secondaire"])
-                continue
+    def __init__(self):
+        self.mode_sombre = True
+        self.plein_ecran = False
+        self.mode_auto_moteur = True      # True = Auto (clavier bloqué), False = Manuel (clavier actif)
+        self.cibles_mobiles = True
+        self.inverser_x = False
 
-            x_aff = info["x_mm"] * signe_x
-            angle_aff = math.degrees(math.atan2(x_aff, info["y_mm"]))
-            masquee = (filtrer_proche and info["zone_morte"]) or (masquer_fixes and info["statique"])
+        # Angles courants des moteurs Pan (-90°..+90°) et Tilt (-30°..+30°)
+        self.pan_deg = 0.0
+        self.tilt_deg = 0.0
+        self._sens_pan = 1.0
+        self._sens_tilt = 1.0
+        self._dernier_tick = time.monotonic()
 
-            enrichie = dict(info)
-            enrichie["x_aff"] = x_aff
-            enrichie["angle_aff"] = angle_aff
-            enrichie["masquee"] = masquee
-            preparees.append(enrichie)
+        # Pilotes matériels
+        self.moteurs = ControleurMoteursPCA9685()
+        self.radar = LecteurRadarLD2450()
 
-            if masquee:
-                self.historique_positions[i].clear()
-                raison = "Filtrée <0,75m" if info["zone_morte"] else "Filtrée V=0"
-                badge_bg = t["bordure"]
-                badge_fg = t["secondaire"]
-                txt_fg = t["secondaire"]
-            else:
-                nb_visibles += 1
-                if incrementer:
-                    self.compteurs_cibles[i] += 1
-                    r_m = min(info["dist_m"], PORTEE_MAX_M)
-                    ang_r = math.radians(max(-ANGLE_MAX_DEG, min(ANGLE_MAX_DEG, angle_aff)))
-                    self.historique_positions[i].append(
-                        (r_m * math.sin(ang_r), r_m * math.cos(ang_r))
-                    )
-                raison = "Hors cône" if info["hors_cone"] else ("Zone <0,75m" if info["zone_morte"] else "Détectée")
-                badge_bg = COULEURS_CIBLES[i]
-                badge_fg = "white"
-                txt_fg = t["titre"]
+        # 3 cibles dans le repère fixe de la pièce
+        self.cibles: list[Cible3D] = [
+            Cible3D(f"Cible {i + 1}", COULEURS_CIBLES[i]) for i in range(3)
+        ]
+        for c in self.cibles:
+            c.initialiser_aleatoire()
 
-            dist_m = info["dist_m"]
-            dist_cm = int(round(info["dist_mm"] / 10.0))
-            v_cm = info["vit_cm_s"]
-            sens = "Immobile" if v_cm == 0 else ("Rapprochement" if v_cm < 0 else "Éloignement")
+        self.derniere_trame = ENTETE_TRAME + b"\x00" * 24 + FIN_TRAME
+        self.fenetre_coordonnees: VueCoordonnees | None = None
+        self._geom_radar: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
-            ui["badge"].config(text=raison, bg=badge_bg, fg=badge_fg)
-            ui["hits"].config(text=f"Trames : {self.compteurs_cibles[i]:05d}", fg=t["texte"])
-            ui["brut"].config(text=info["brut"], fg=t["secondaire"])
-            ui["x"].config(text=f"X     : {x_aff:+5d} mm", fg=txt_fg)
-            ui["y"].config(text=f"Y     : {info['y_mm']:+5d} mm", fg=t["texte"] if not masquee else t["secondaire"])
-            ui["dist"].config(text=f"Dist  : {dist_m:4.2f} m ({dist_cm:3d} cm)", fg=txt_fg)
-            ui["angle"].config(text=f"Angle : {angle_aff:+5.1f} °", fg=t["texte"] if not masquee else t["secondaire"])
-            ui["vit"].config(text=f"Vit : {v_cm:+4d} cm/s ({v_cm / 100.0:+5.2f} m/s)", fg=txt_fg)
-            ui["sens"].config(text=f"Sens: {sens:<13}", fg=t["texte"] if not masquee else t["secondaire"])
-            ui["res"].config(text=f"Gate FFT : {info['gate_mm']:3d} mm", fg=t["secondaire"])
+        self.fenetre = tk.Tk()
+        self.fenetre.title("Pupitre Radar HLK-LD2450 • Tourelle Pan/Tilt (-90°/+90° • -30°/+30°)")
+        self._configurer_fenetre()
 
-        self.cibles_affichees = preparees
-        self.lbl_compteur_actifs.config(text=f"Actives : {nb_visibles} / 3")
+        self.canvas = tk.Canvas(self.fenetre, bg=self.theme["fond"], highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.dessiner())
 
-        for i in range(3):
-            self._dessiner_jauge_distance(i)
-        self._dessiner_cibles_radar()
+        # Zones cliquables sur le canevas
+        self.canvas.tag_bind("btn_mode_moteur", "<Button-1>", lambda e: self.basculer_mode_moteur())
+        self.canvas.tag_bind("btn_centrer", "<Button-1>", lambda e: self.centrer_moteurs())
+        self.canvas.tag_bind("btn_nouvelles_cibles", "<Button-1>", lambda e: self.regenerer_cibles())
+        self.canvas.tag_bind("btn_detecter", "<Button-1>", lambda e: self.detecter_materiel())
+        self.canvas.tag_bind("btn_coordonnees", "<Button-1>", lambda e: self.ouvrir_coordonnees())
+        self.canvas.tag_bind("btn_theme", "<Button-1>", lambda e: self.basculer_theme())
+        self.canvas.tag_bind("chk_mobiles", "<Button-1>", lambda e: self.basculer_cibles_mobiles())
 
-    def _couleur_octet(self, idx: int, trame: bytes) -> str:
-        t = self.theme
-        if idx < 4:
-            return t["octet_entete"]
-        if idx >= 28:
-            return t["octet_fin"]
-        num_cible = (idx - 4) // 8
-        bloc = trame[4 + num_cible * 8 : 4 + (num_cible + 1) * 8]
-        return t["octet_vide"] if bloc == b"\x00" * 8 else COULEURS_CIBLES[num_cible]
+        for tag in (
+            "btn_mode_moteur",
+            "btn_centrer",
+            "btn_nouvelles_cibles",
+            "btn_detecter",
+            "btn_coordonnees",
+            "btn_theme",
+            "chk_mobiles",
+        ):
+            self.canvas.tag_bind(tag, "<Enter>", lambda e: self.canvas.configure(cursor="hand2"))
+            self.canvas.tag_bind(tag, "<Leave>", lambda e: self.canvas.configure(cursor=""))
 
-    def _maj_statut(self, texte: str, alerte: bool):
-        t = self.theme
-        bg = t["warn_bg"] if alerte else t["ok_bg"]
-        fg = t["warn_fg"] if alerte else t["ok_fg"]
-        self.cadre_statut.configure(bg=bg, highlightbackground=fg)
-        self.lbl_statut.configure(text=texte, bg=bg, fg=fg)
+        # Contrôle clavier (strictement ignoré lorsque mode_auto_moteur == True)
+        self.fenetre.bind("<Left>", lambda e: self._gerer_clavier(-5.0, 0.0))
+        self.fenetre.bind("<Right>", lambda e: self._gerer_clavier(+5.0, 0.0))
+        self.fenetre.bind("<Up>", lambda e: self._gerer_clavier(0.0, +3.0))
+        self.fenetre.bind("<Down>", lambda e: self._gerer_clavier(0.0, -3.0))
+        self.fenetre.bind("<space>", lambda e: self._gerer_clavier_centre())
+        self.fenetre.bind("<F11>", lambda e: self._basculer_plein_ecran())
+        self.fenetre.bind("<Escape>", lambda e: self._quitter_plein_ecran())
+        self.fenetre.protocol("WM_DELETE_WINDOW", self._fermer)
+
+        self.detecter_materiel()
+        self.fenetre.after(PERIODE_BOUCLE_MS, self._boucle_principale)
+
+    @property
+    def theme(self) -> dict:
+        return THEMES["dark" if self.mode_sombre else "light"]
+
+    @property
+    def libelle_mode_systeme(self) -> str:
+        if self.radar.connecte and self.moteurs.connecte:
+            return "MODE RÉEL COMPLET (Radar + Moteurs)"
+        if self.moteurs.connecte and not self.radar.connecte:
+            return "SEMI-SIMULATION (Moteurs réels • Radar simulé)"
+        if self.radar.connecte and not self.moteurs.connecte:
+            return "SEMI-SIMULATION (Radar réel • Moteurs simulés)"
+        return "SIMULATION COMPLÈTE (Cibles 3D + Trames générées)"
+
+    def _configurer_fenetre(self):
+        ecran_w = self.fenetre.winfo_screenwidth()
+        ecran_h = self.fenetre.winfo_screenheight()
+        self.fenetre.minsize(min(MIN_RADAR[0], ecran_w), min(MIN_RADAR[1], ecran_h))
+
+        largeur = min(1160, ecran_w)
+        hauteur = min(720, ecran_h)
+        pos_x = max(0, (ecran_w - largeur) // 2)
+        pos_y = max(0, (ecran_h - hauteur) // 2)
+        self.fenetre.geometry(f"{largeur}x{hauteur}+{pos_x}+{pos_y}")
 
     # ==========================================================================
-    # Thèmes et plein écran
+    # Détection matérielle & Actions utilisateur
     # ==========================================================================
+    def detecter_materiel(self):
+        self.moteurs.detecter_et_initialiser()
+        if self.moteurs.connecte:
+            self.moteurs.positionner_angles(self.pan_deg, self.tilt_deg)
+
+        if self.radar.detecter_et_ouvrir():
+            self.radar.activer_multi_cibles()
+        self.dessiner()
+
+    def basculer_mode_moteur(self):
+        self.mode_auto_moteur = not self.mode_auto_moteur
+        self.dessiner()
+
+    def centrer_moteurs(self):
+        if self.mode_auto_moteur:
+            self.mode_auto_moteur = False
+        self.pan_deg = 0.0
+        self.tilt_deg = 0.0
+        self.moteurs.positionner_angles(0.0, 0.0)
+        self.dessiner()
+
+    def regenerer_cibles(self):
+        for c in self.cibles:
+            c.initialiser_aleatoire()
+        self.dessiner()
+
+    def basculer_cibles_mobiles(self):
+        self.cibles_mobiles = not self.cibles_mobiles
+        self.dessiner()
+
+    def _gerer_clavier(self, delta_pan: float, delta_tilt: float):
+        """Déplace les moteurs uniquement en mode MANUEL (aucun effet en mode AUTO)."""
+        if self.mode_auto_moteur:
+            return
+        self.pan_deg = clamp(self.pan_deg + delta_pan, PAN_MIN_DEG, PAN_MAX_DEG)
+        self.tilt_deg = clamp(self.tilt_deg + delta_tilt, TILT_MIN_DEG, TILT_MAX_DEG)
+        self.moteurs.positionner_angles(self.pan_deg, self.tilt_deg)
+
+    def _gerer_clavier_centre(self):
+        if self.mode_auto_moteur:
+            return
+        self.pan_deg = 0.0
+        self.tilt_deg = 0.0
+        self.moteurs.positionner_angles(0.0, 0.0)
+
     def basculer_theme(self):
         self.mode_sombre = not self.mode_sombre
-        self._appliquer_theme()
-        if self._derniere_trame is not None:
-            self._traiter_trame(
-                self._derniere_trame, source=self._derniere_source, incrementer=False
-            )
+        self.fenetre.configure(bg=self.theme["fond"])
+        self.canvas.configure(bg=self.theme["fond"])
+        self.dessiner()
+        if self.fenetre_coordonnees is not None and self.fenetre_coordonnees.winfo_exists():
+            self.fenetre_coordonnees.theme = self.theme
+            self.fenetre_coordonnees.dessiner()
 
-    def _appliquer_theme(self):
+    def ouvrir_coordonnees(self):
+        if self.fenetre_coordonnees is None or not self.fenetre_coordonnees.winfo_exists():
+            self.fenetre_coordonnees = VueCoordonnees(self.fenetre, self.cibles, self.theme)
+        self.fenetre_coordonnees.theme = self.theme
+        self.fenetre_coordonnees.actualiser(self.derniere_trame, self.pan_deg, self.tilt_deg)
+        self.fenetre_coordonnees.lift()
+
+    # ==========================================================================
+    # Boucle temps réel (Moteurs + Acquisition / Simulation + Rendu)
+    # ==========================================================================
+    def _boucle_principale(self):
+        maintenant = time.monotonic()
+        dt = clamp(maintenant - self._dernier_tick, 0.005, 0.2)
+        self._dernier_tick = maintenant
+
+        # 1. Mise à jour des angles moteurs en mode AUTO (-90°/+90° Pan, -30°/+30° Tilt)
+        if self.mode_auto_moteur:
+            self.pan_deg += self._sens_pan * 36.0 * dt
+            if self.pan_deg >= PAN_MAX_DEG:
+                self.pan_deg = PAN_MAX_DEG
+                self._sens_pan = -1.0
+            elif self.pan_deg <= PAN_MIN_DEG:
+                self.pan_deg = PAN_MIN_DEG
+                self._sens_pan = 1.0
+
+            self.tilt_deg += self._sens_tilt * 14.0 * dt
+            if self.tilt_deg >= TILT_MAX_DEG:
+                self.tilt_deg = TILT_MAX_DEG
+                self._sens_tilt = -1.0
+            elif self.tilt_deg <= TILT_MIN_DEG:
+                self.tilt_deg = TILT_MIN_DEG
+                self._sens_tilt = 1.0
+
+            self.moteurs.positionner_angles(self.pan_deg, self.tilt_deg)
+
+        # 2. Acquisition radar réel OU génération cibles + trame 30 octets en simulation
+        if self.radar.connecte:
+            trame_recue = self.radar.lire_derniere_trame()
+            if trame_recue is not None:
+                self.derniere_trame = trame_recue
+                mesures = LD2450Protocole.decoder_trame(trame_recue)
+                for idx, cible in enumerate(self.cibles):
+                    cible.mettre_a_jour_depuis_radar_reel(
+                        mesures[idx], self.pan_deg, self.tilt_deg, self.inverser_x
+                    )
+        else:
+            mesures_locales: list[dict | None] = []
+            for cible in self.cibles:
+                if self.cibles_mobiles:
+                    cible.avancer_simulation(dt)
+                mesure = cible.projeter_dans_cone_radar(
+                    self.pan_deg, self.tilt_deg, self.inverser_x
+                )
+                mesures_locales.append(mesure)
+            self.derniere_trame = LD2450Protocole.encoder_trame(mesures_locales)
+
+        # 3. Mise à jour visuelle
+        self.dessiner()
+        if self.fenetre_coordonnees is not None and self.fenetre_coordonnees.winfo_exists():
+            self.fenetre_coordonnees.actualiser(self.derniere_trame, self.pan_deg, self.tilt_deg)
+
+        self.fenetre.after(PERIODE_BOUCLE_MS, self._boucle_principale)
+
+    # ==========================================================================
+    # Rendu graphique du pupitre principal
+    # ==========================================================================
+    def dessiner(self):
+        self.canvas.delete("all")
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w < 20 or h < 20:
+            return
+
         t = self.theme
-        self.fenetre.configure(bg=t["fond"])
-        self.cadre_top.configure(bg=t["fond"])
-        self.corps.configure(bg=t["fond"])
-        self.lbl_app.configure(bg=t["fond"], fg=t["titre"])
+        self.canvas.configure(bg=t["fond"])
+        e = facteur_echelle(w, h, REF_RADAR)
 
-        self.btn_refresh.configure(bg=t["panneau"], fg=t["titre"])
-        self.btn_detecter.configure(bg=t["bouton_scan"], fg="white")
-        self.btn_multi.configure(bg=t["bouton_multi"], fg="white")
-        self.btn_lire_une.configure(bg=t["bouton"], fg="white")
-        self.btn_continu.configure(
-            bg=t["bouton_stop"] if self.lecture_continue else t["bouton_alt"], fg="white"
+        # Bandeau supérieur : État matériel + Boutons de contrôle
+        h_barre = max(34.0, 38 * e)
+        self._dessiner_barre_superieure(w, h_barre, e)
+
+        # Bandeau inférieur : Trame brute de 30 octets colorée
+        h_trame = max(34.0, 38 * e)
+        self._dessiner_bandeau_trame(0, h - h_trame, w, h, e)
+
+        # Zone centrale : Radar 360° + cône 120° (gauche) / Panneau mesures (droite)
+        y_haut = h_barre
+        y_bas = h - h_trame
+        en_cote = (w / max(y_bas - y_haut, 1)) >= SEUIL_COTE
+        split = w * (1 - PART_PANNEAU_COTE) if en_cote else y_haut + (y_bas - y_haut) * (1 - PART_PANNEAU_DESSOUS)
+
+        zone_radar = (0, y_haut, split, y_bas) if en_cote else (0, y_haut, w, split)
+        zone_panneau = (split, y_haut, w, y_bas) if en_cote else (0, split, w, y_bas)
+
+        self._dessiner_radar(zone_radar, e)
+        self._dessiner_panneau(zone_panneau, e, en_cote)
+
+    def _dessiner_barre_superieure(self, w: float, h: float, e: float):
+        t = self.theme
+        self.canvas.create_rectangle(0, 0, w, h, fill=t["panneau"], outline=t["bordure"])
+
+        # Badge d'état système (Réel / Semi-simulation / Simulation)
+        tout_reel = self.radar.connecte and self.moteurs.connecte
+        bg_statut = t["ok_bg"] if tout_reel else t["warn_bg"]
+        fg_statut = t["ok_fg"] if tout_reel else t["warn_fg"]
+
+        pad = 6 * e
+        x_cur = pad
+        w_badge = min(w * 0.44, max(210.0, 320 * e))
+        self.canvas.create_rectangle(
+            x_cur, pad * 0.7, x_cur + w_badge, h - pad * 0.7,
+            fill=bg_statut, outline=fg_statut
         )
-        self.btn_exemple.configure(bg=t["panneau"], fg=t["titre"])
-        self.btn_theme.configure(
-            text="☀ Clair" if self.mode_sombre else "☾ Sombre",
-            bg=t["panneau"],
-            fg=t["titre"],
+        self.canvas.create_text(
+            x_cur + 8 * e,
+            h / 2,
+            text=f"● {self.libelle_mode_systeme}",
+            anchor="w",
+            fill=fg_statut,
+            font=police(8, e, True),
         )
 
-        alerte_courante = self.lbl_statut.cget("fg") in (
-            THEMES["dark"]["warn_fg"],
-            THEMES["light"]["warn_fg"],
+        # Bouton thème (☀ / ☾) à l'extrême droite
+        t_ico = max(20.0, h - 12 * e)
+        x_droite = w - pad
+        self.canvas.create_oval(
+            x_droite - t_ico, (h - t_ico) / 2, x_droite, (h + t_ico) / 2,
+            fill=t["fond"], outline=t["bordure"], tags="btn_theme"
         )
-        self._maj_statut(self.lbl_statut.cget("text"), alerte=alerte_courante)
+        self.canvas.create_text(
+            x_droite - t_ico / 2, h / 2,
+            text="☀" if self.mode_sombre else "☾",
+            fill=t["titre"], font=police(9, e, True), tags="btn_theme"
+        )
+        x_droite -= t_ico + pad
 
-        for panneau in (self.cadre_etape1, self.cadre_etape2, self.cadre_etape3):
-            panneau.configure(bg=t["panneau"], highlightbackground=t["bordure"])
+        # Boutons d'action alignés à droite
+        boutons = [
+            ("🔍 Détecter", t["bouton"], "btn_detecter", 78 * e),
+            ("🎲 Cibles", t["bouton"], "btn_nouvelles_cibles", 72 * e),
+            ("⌖ Centrer", t["carte"], "btn_centrer", 72 * e),
+            (
+                "⚙ Moteur : AUTO" if self.mode_auto_moteur else "🕹 Moteur : MANUEL",
+                t["bouton_auto"] if self.mode_auto_moteur else t["bouton_manuel"],
+                "btn_mode_moteur",
+                132 * e,
+            ),
+        ]
+        for label, bg_btn, tag, larg in boutons:
+            larg = max(56.0, larg)
+            if x_droite - larg < x_cur + w_badge + pad:
+                break
+            fg_btn = t["titre"] if bg_btn == t["carte"] else "white"
+            self.canvas.create_rectangle(
+                x_droite - larg, pad * 0.7, x_droite, h - pad * 0.7,
+                fill=bg_btn, outline=t["bordure"], tags=tag
+            )
+            self.canvas.create_text(
+                x_droite - larg / 2, h / 2,
+                text=label, fill=fg_btn, font=police(8, e, True), tags=tag
+            )
+            x_droite -= larg + pad * 0.8
 
-        self.entete_e2.configure(bg=t["panneau"])
-        self.cadre_legende.configure(bg=t["panneau"])
-        self.cadre_octets.configure(bg=t["panneau"])
-        self.entete_e3.configure(bg=t["panneau"])
-        self.grille_etape3.configure(bg=t["panneau"])
-        self.col_fiches.configure(bg=t["panneau"])
-        self.cadre_radar.configure(bg=t["radar_fond"], highlightbackground=t["bordure"])
+    def _dessiner_bandeau_trame(self, x0: float, y0: float, x1: float, y1: float, e: float):
+        """Affiche les 30 octets hexadécimaux de la trame active (en-tête, 3 cibles, fin)."""
+        t = self.theme
+        self.canvas.create_rectangle(x0, y0, x1, y1, fill=t["panneau"], outline=t["bordure"])
 
-        for chk in (self.chk_face_a_moi, self.chk_filtre_proche, self.chk_masquer_fixes):
-            chk.configure(
-                bg=t["panneau"],
-                fg=t["titre"],
-                selectcolor=t["carte"],
-                activebackground=t["panneau"],
-                activeforeground=t["titre"],
+        marge_g = 10 * e
+        self.canvas.create_text(
+            marge_g, (y0 + y1) / 2, text="TRAME 30B :", anchor="w",
+            fill=t["traits"], font=police(8, e, True)
+        )
+
+        x_debut = marge_g + max(72.0, 82 * e)
+        largeur_dispo = max(x1 - x_debut - 10 * e, 120.0)
+        pas = largeur_dispo / TAILLE_TRAME
+        box_w = max(8.0, pas - 2.0)
+        box_h = max(14.0, (y1 - y0) - 10 * e)
+        cy = (y0 + y1) / 2
+
+        for idx, octet in enumerate(self.derniere_trame):
+            bx = x_debut + idx * pas
+            if idx < 4:
+                bg_oct = t["octet_entete"]
+            elif idx >= 28:
+                bg_oct = t["octet_fin"]
+            else:
+                num_c = (idx - 4) // 8
+                bloc = self.derniere_trame[4 + num_c * 8 : 4 + (num_c + 1) * 8]
+                bg_oct = t["octet_vide"] if bloc == b"\x00" * 8 else COULEURS_CIBLES[num_c]
+
+            self.canvas.create_rectangle(
+                bx, cy - box_h / 2, bx + box_w, cy + box_h / 2, fill=bg_oct, outline=""
+            )
+            self.canvas.create_text(
+                bx + box_w / 2, cy, text=f"{octet:02X}", fill="white",
+                font=("Consolas", max(6, round(7 * e)), "bold")
             )
 
-        for lbl in (self.lbl_t1, self.lbl_t2, self.lbl_t3):
-            lbl.configure(bg=t["panneau"], fg=t["accent"])
-        self.lbl_info_lecture.configure(bg=t["panneau"], fg=t["texte"])
-        self.lbl_compteur_actifs.configure(bg=t["panneau"], fg=t["titre"])
+    @staticmethod
+    def _point_polaire(cx: float, cy: float, rayon: float, azimut_deg: float) -> tuple[float, float]:
+        """0° = Nord (haut, +Y), +90° = Est (droite, +X), -90° = Ouest (gauche, -X)."""
+        rad = math.radians(azimut_deg)
+        return cx + rayon * math.sin(rad), cy - rayon * math.cos(rad)
 
-        couleurs_leg = {
-            "entete": t["octet_entete"],
-            "c1": COULEURS_CIBLES[0],
-            "c2": COULEURS_CIBLES[1],
-            "c3": COULEURS_CIBLES[2],
-            "fin": t["octet_fin"],
-        }
-        for lbl, role in self.labels_legende:
-            lbl.configure(bg=couleurs_leg[role])
+    def _dessiner_radar(self, zone: tuple[float, float, float, float], e: float):
+        t = self.theme
+        x0, y0, x1, y1 = zone
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
 
-        for i, ui in enumerate(self.cartes_cibles):
-            ui["carte"].configure(bg=t["carte"], highlightbackground=COULEURS_CIBLES[i])
-            for conteneur in ("entete", "ligne_bas"):
-                ui[conteneur].configure(bg=t["carte"])
-            ui["nom"].configure(bg=t["carte"])
-            for cle in ("hits", "brut", "x", "y", "dist", "angle", "vit", "sens", "res"):
-                ui[cle].configure(bg=t["carte"])
-            self._dessiner_jauge_distance(i)
+        marge_ext = max(26.0, 34 * e)
+        rayon = max(min(x1 - x0, y1 - y0) / 2 - marge_ext, 15.0)
+        self._geom_radar = (cx, cy, rayon)
+        trait = epaisseur(e)
 
-        self._dessiner_grille_radar()
-        self._dessiner_cibles_radar()
+        # 1. Cône de détection actif de 120° (±60° autour de pan_deg)
+        # Dans Tkinter create_arc : 0° = Est (+X), sens anti-horaire -> 90° = Nord (+Y)
+        start_tk = (90.0 - self.pan_deg) - DEMI_CONE_H_DEG
+        self.canvas.create_arc(
+            cx - rayon, cy - rayon, cx + rayon, cy + rayon,
+            start=start_tk, extent=2 * DEMI_CONE_H_DEG,
+            style="pieslice", fill=t["cone_fill"], outline=t["cone_bord"], width=trait
+        )
+
+        # Zone proche < 0,75 m dans le cône
+        r_min = rayon * (PORTEE_MIN_M / PORTEE_MAX_M)
+        self.canvas.create_arc(
+            cx - r_min, cy - r_min, cx + r_min, cy + r_min,
+            start=start_tk, extent=2 * DEMI_CONE_H_DEG,
+            style="pieslice", fill=t["zone_morte"], outline=t["cone_bord"], dash=(2, 2), width=1
+        )
+
+        # 2. Cercles de distance (1,5 m ; 3,0 m ; 4,5 m ; 6,0 m)
+        for i in range(1, 5):
+            r = rayon * i / 4.0
+            self.canvas.create_oval(
+                cx - r, cy - r, cx + r, cy + r,
+                outline=t["traits"], width=trait if i == 4 else 1,
+                dash=() if i == 4 else (3, 3)
+            )
+            lx, ly = self._point_polaire(cx, cy, r, 45.0)
+            self.canvas.create_text(
+                lx + 4 * e, ly - 4 * e, text=f"{PORTEE_MAX_M * i / 4.0:g}m",
+                fill=t["traits"], font=police(7, e, True), anchor="sw"
+            )
+
+        # 3. Axes principaux + graduations angulaires (-180° à +150°, 0° = Nord / Face)
+        self.canvas.create_line(cx - rayon, cy, cx + rayon, cy, fill=t["traits"], width=1, dash=(2, 3))
+        self.canvas.create_line(cx, cy - rayon, cx, cy + rayon, fill=t["traits"], width=1, dash=(2, 3))
+
+        rayon_etiq = rayon + max(12.0, 15 * e)
+        for az in range(-150, 181, 30):
+            tx, ty = self._point_polaire(cx, cy, rayon_etiq, float(az))
+            lbl = "0° (Face)" if az == 0 else f"{az:+d}°"
+            self.canvas.create_text(
+                tx, ty, text=lbl, fill=t["graduations"],
+                font=police(7, e, az in (-90, 0, 90))
+            )
+
+        # Axe central de visée du radar (pan_deg)
+        bx, by = self._point_polaire(cx, cy, rayon, self.pan_deg)
+        self.canvas.create_line(cx, cy, bx, by, fill=t["cone_bord"], width=trait, dash=(5, 3))
+
+        # 4. Dessin des cibles dans le repère fixe de la pièce (invariantes lors de la rotation)
+        echelle_px = rayon / PORTEE_MAX_M
+        r_cible = max(4.5, 6.5 * e)
+
+        for c in self.cibles:
+            # Trajectoire récente
+            if len(c.trace) >= 2:
+                pts_ligne = []
+                for tx_m, ty_m in c.trace:
+                    pts_ligne.extend([cx + tx_m * echelle_px, cy - ty_m * echelle_px])
+                self.canvas.create_line(*pts_ligne, fill=c.couleur, width=1.2)
+
+            px = cx + clamp(c.x_m, -PORTEE_MAX_M, PORTEE_MAX_M) * echelle_px
+            py = cy - clamp(c.y_m, -PORTEE_MAX_M, PORTEE_MAX_M) * echelle_px
+
+            if c.detectee:
+                self.canvas.create_oval(
+                    px - r_cible * 1.5, py - r_cible * 1.5,
+                    px + r_cible * 1.5, py + r_cible * 1.5,
+                    outline=c.couleur, width=1.2
+                )
+                self.canvas.create_oval(
+                    px - r_cible, py - r_cible, px + r_cible, py + r_cible,
+                    fill=c.couleur, outline=t["contour"], width=trait
+                )
+                etiq = f"{c.id_cible} ({c.distance_3d:.2f}m)"
+            else:
+                # Cible hors du cône de 120° : contour pointillé discret indiquant sa position réelle
+                self.canvas.create_oval(
+                    px - r_cible * 0.85, py - r_cible * 0.85,
+                    px + r_cible * 0.85, py + r_cible * 0.85,
+                    fill=t["fond"], outline=c.couleur, width=1.5, dash=(2, 2)
+                )
+                etiq = f"{c.id_cible} (hors 120°)"
+
+            self.canvas.create_text(
+                px + 8 * e, py - 6 * e, text=etiq, anchor="sw",
+                fill=c.couleur if c.detectee else t["secondaire"],
+                font=police(7, e, c.detectee)
+            )
+
+        # Capteur au centre
+        self.canvas.create_oval(cx - 4 * e, cy - 4 * e, cx + 4 * e, cy + 4 * e, fill=t["traits"], outline="")
+
+    def _dessiner_panneau(self, zone: tuple[float, float, float, float], e: float, en_cote: bool):
+        t = self.theme
+        x0, y0, x1, y1 = zone
+        m, p = 5 * e, 10 * e
+        gauche, haut, droite, bas = x0 + m + p, y0 + m + p, x1 - m - p, y1 - m - p
+
+        self.canvas.create_rectangle(
+            x0 + m, y0 + m, x1 - m, y1 - m, fill=t["panneau"], outline=t["bordure"]
+        )
+
+        # En-tête tourelle : angles Pan / Tilt + aide clavier
+        self.canvas.create_text(
+            gauche, haut,
+            text=f"Tourelle • Pan : {self.pan_deg:+5.1f}°  |  Tilt : {self.tilt_deg:+5.1f}°",
+            anchor="nw", fill=t["titre"], font=police(9, e, True)
+        )
+
+        aide_txt = (
+            "Mode AUTO actif (clavier verrouillé)"
+            if self.mode_auto_moteur
+            else "Mode MANUEL : ←/→ Pan (-90/+90°) • ↑/↓ Tilt (-30/+30°)"
+        )
+        self.canvas.create_text(
+            gauche, haut + 17 * e, text=aide_txt, anchor="nw",
+            fill=t["graduations"] if self.mode_auto_moteur else t["bouton_manuel"],
+            font=police(7, e, True)
+        )
+
+        # Case à cocher : Cibles mobiles (en simulation)
+        y_chk = haut + 33 * e
+        if not self.radar.connecte:
+            coche = "☑" if self.cibles_mobiles else "☐"
+            self.canvas.create_text(
+                gauche, y_chk,
+                text=f"{coche} Cibles mobiles dans la pièce (décocher pour figer)",
+                anchor="nw", fill=t["texte"], font=police(7, e), tags="chk_mobiles"
+            )
+            z_haut = y_chk + 18 * e
+        else:
+            z_haut = y_chk + 4 * e
+
+        # Bouton d'ouverture de la fenêtre des coordonnées cartésiennes & plan vertical
+        btn_h = max(26.0, 30 * e)
+        btn_haut = bas - btn_h
+        self.canvas.create_rectangle(
+            gauche, btn_haut, droite, bas, fill=t["bouton"], outline="", tags="btn_coordonnees"
+        )
+        self.canvas.create_text(
+            (gauche + droite) / 2, (btn_haut + bas) / 2,
+            text="Coordonnées Cartésiennes & Plan Vertical",
+            fill="white", font=police(8, e, True), tags="btn_coordonnees"
+        )
+
+        # Fiches synthétiques des 3 cibles (coordonnées cartésiennes dans la pièce)
+        z_bas = btn_haut - 8 * e
+        n = len(self.cibles)
+        for i, c in enumerate(self.cibles):
+            bx = gauche if en_cote else gauche + i * (droite - gauche) / n
+            by = z_haut + i * (z_bas - z_haut) / n if en_cote else z_haut
+
+            statut_cible = "● Détectée" if c.detectee else "○ Hors cône 120°"
+            self.canvas.create_text(
+                bx, by, text=f"{c.id_cible}  ({statut_cible})", anchor="nw",
+                fill=c.couleur, font=police(8, e, True)
+            )
+            lignes = [
+                f"X={c.x_m * 1000:+5.0f} mm | Y={c.y_m * 1000:+5.0f} mm | Z={c.z_m * 1000:+5.0f} mm",
+                f"Dist. 3D : {c.distance_3d:4.2f} m  |  Vit. : {c.vitesse_m_s:4.2f} m/s",
+            ]
+            for k, ligne in enumerate(lignes):
+                self.canvas.create_text(
+                    bx + 6 * e, by + (15 + 14 * k) * e, text=ligne, anchor="nw",
+                    fill=t["texte"] if c.detectee else t["secondaire"],
+                    font=("Consolas", max(6, round(7.5 * e)))
+                )
 
     def _basculer_plein_ecran(self):
         self.plein_ecran = not self.plein_ecran
@@ -1477,8 +1263,8 @@ class IHMTramesLD2450:
             self.fenetre.attributes("-fullscreen", False)
 
     def _fermer(self):
-        self.lecture_continue = False
-        self._fermer_port()
+        self.radar.fermer()
+        self.moteurs.fermer()
         self.fenetre.destroy()
 
     def lancer(self):
@@ -1486,4 +1272,4 @@ class IHMTramesLD2450:
 
 
 if __name__ == "__main__":
-    IHMTramesLD2450().lancer()
+    InterfaceRadar().lancer()
