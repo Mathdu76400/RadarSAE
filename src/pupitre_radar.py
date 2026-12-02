@@ -1,5 +1,6 @@
-"""Pupitre Radar HLK-LD2450 + Tourelle Pan/Tilt PCA9685 :
-- Détection automatique du radar (UART 256000/115200 bauds) et de la carte moteurs PCA9685 (I2C 0x40).
+"""Pupitre Radar HLK-LD2450 + Tourelle Pan/Tilt PCA9685 (Compatible Raspberry Pi) :
+- Détection automatique du radar (UART Raspberry Pi /dev/serial0, ttyAMA0, ttyS0, USB-TTL).
+- Détection automatique de la carte moteurs PCA9685 sur tous les bus /dev/i2c-* (0x40..0x47).
 - Cibles aléatoires générées uniquement si le radar est absent ; en mode réel, seules les cibles vues s'affichent.
 - Cibles hors de portée (< 0,75 m, > 6,0 m ou hors cône 120°) totalement masquées.
 - Balayage moteur Auto (Pan -90°/+90° uniquement, clavier verrouillé) ou Manuel (Pan + Tilt clavier).
@@ -8,7 +9,9 @@
 
 from __future__ import annotations
 from collections import deque
+import glob
 import math
+import os
 import random
 import struct
 import sys
@@ -36,7 +39,7 @@ Z_MIN_M, Z_MAX_M = -3.0, 3.0
 PAN_MIN_DEG, PAN_MAX_DEG = -90.0, 90.0
 TILT_MIN_DEG, TILT_MAX_DEG = -30.0, 30.0
 
-# Configuration I2C PCA9685 (bus 1, adresse 0x40)
+# Configuration I2C PCA9685 (bus 1, adresse 0x40 par défaut)
 PCA9685_BUS_I2C = 1
 PCA9685_ADRESSE = 0x40
 CANAL_SERVO_PAN = 0          # Canal 0 : horizontal (-90° à +90°)
@@ -222,7 +225,7 @@ class LD2450Protocole:
 # Pilote matériel I2C PCA9685 (Servomoteurs Pan/Tilt)
 # ==============================================================================
 class ControleurMoteursPCA9685:
-    """Pilote I2C PCA9685 (0x40) avec bascule automatique en mode simulé si absent."""
+    """Pilote I2C PCA9685 avec scan multi-bus / multi-adresses sur Raspberry Pi."""
 
     def __init__(self, bus_id: int = PCA9685_BUS_I2C, adresse: int = PCA9685_ADRESSE):
         self.bus_id = bus_id
@@ -230,6 +233,7 @@ class ControleurMoteursPCA9685:
         self._bus = None
         self.connecte = False
         self.info_materiel = "Simulé"
+        self.dernier_diagnostic = ""
 
     def detecter_et_initialiser(self) -> bool:
         self.fermer()
@@ -241,25 +245,71 @@ class ControleurMoteursPCA9685:
             except ImportError:
                 self.connecte = False
                 self.info_materiel = "Simulé"
+                self.dernier_diagnostic = "Module smbus2/smbus absent"
+                print("[PCA9685] Module Python smbus2/smbus introuvable.")
                 return False
 
-        try:
-            bus = smbus_mod.SMBus(self.bus_id)
-            old_mode = bus.read_byte_data(self.adresse, 0x00)
-            bus.write_byte_data(self.adresse, 0x00, (old_mode & 0x7F) | 0x10)
-            bus.write_byte_data(self.adresse, 0xFE, 121)  # 50 Hz
-            bus.write_byte_data(self.adresse, 0x00, old_mode & 0xEF)
-            time.sleep(0.005)
-            bus.write_byte_data(self.adresse, 0x00, (old_mode & 0xEF) | 0xA1)
+        # Construire la liste des bus I2C disponibles sur la Raspberry Pi (bus 1 prioritaire)
+        bus_candidats: list[int] = [self.bus_id]
+        for chemin_i2c in sorted(glob.glob("/dev/i2c-*")):
+            try:
+                num_bus = int(chemin_i2c.rsplit("-", 1)[1])
+                if num_bus not in bus_candidats:
+                    bus_candidats.append(num_bus)
+            except ValueError:
+                continue
 
-            self._bus = bus
-            self.connecte = True
-            self.info_materiel = f"PCA9685 (0x{self.adresse:02X})"
-            return True
-        except Exception:
-            self.connecte = False
-            self.info_materiel = "Simulé"
-            return False
+        # Tester 0x40 en priorité, puis 0x41..0x47 (si cavalier d'adresse soudé)
+        adresses_candidates = [self.adresse] + [a for a in range(0x40, 0x48) if a != self.adresse]
+        derniere_erreur = "Aucune carte PCA9685 détectée sur I2C"
+
+        for bus_id in bus_candidats:
+            if not sys.platform.startswith("win") and not os.path.exists(f"/dev/i2c-{bus_id}"):
+                derniere_erreur = f"/dev/i2c-{bus_id} absent (I2C désactivé ?)"
+                continue
+            try:
+                bus = smbus_mod.SMBus(bus_id)
+            except Exception as exc:
+                derniere_erreur = f"Ouverture /dev/i2c-{bus_id} : {exc}"
+                continue
+
+            for adr in adresses_candidates:
+                try:
+                    old_mode = bus.read_byte_data(adr, 0x00)
+                    # MODE2 (0x01) : OUTDRV = 1 (0x04, sortie totem-pole pour servomoteurs)
+                    bus.write_byte_data(adr, 0x01, 0x04)
+                    # Passage en mode SLEEP (bit 4 = 0x10) avant d'écrire PRE_SCALE (50 Hz)
+                    bus.write_byte_data(adr, 0x00, (old_mode & 0x7F) | 0x10)
+                    time.sleep(0.005)
+                    bus.write_byte_data(adr, 0xFE, 121)  # 50 Hz
+                    # Réveil de l'oscillateur (SLEEP = 0)
+                    bus.write_byte_data(adr, 0x00, old_mode & 0x6F)
+                    time.sleep(0.005)
+                    # Activation Auto-Increment (AI = 0x20) + ALLCALL (0x01)
+                    bus.write_byte_data(adr, 0x00, (old_mode & 0x6F) | 0x21)
+
+                    self._bus = bus
+                    self.bus_id = bus_id
+                    self.adresse = adr
+                    self.connecte = True
+                    self.info_materiel = f"PCA9685 (bus {bus_id}, 0x{adr:02X})"
+                    self.dernier_diagnostic = f"OK sur /dev/i2c-{bus_id} @ 0x{adr:02X}"
+                    print(f"[PCA9685] Carte détectée sur /dev/i2c-{bus_id} (adresse 0x{adr:02X}).")
+                    return True
+                except Exception as exc:
+                    derniere_erreur = f"Bus {bus_id} @ 0x{adr:02X} : {exc}"
+                    continue
+
+            try:
+                bus.close()
+            except Exception:
+                pass
+
+        self.connecte = False
+        self.info_materiel = "Simulé"
+        self.dernier_diagnostic = derniere_erreur
+        print(f"[PCA9685] Non détectée ({derniere_erreur}).")
+        return False
 
     def positionner_angles(self, pan_deg: float, tilt_deg: float):
         if not self.connecte or self._bus is None:
@@ -296,7 +346,7 @@ class ControleurMoteursPCA9685:
 # Pilote matériel UART HLK-LD2450
 # ==============================================================================
 class LecteurRadarLD2450:
-    """Détecte et lit le flux série 30 octets du radar HLK-LD2450."""
+    """Détecte et lit le flux série 30 octets du radar HLK-LD2450 (GPIO UART RPi + USB-TTL)."""
 
     def __init__(self):
         self._serial = None
@@ -305,6 +355,7 @@ class LecteurRadarLD2450:
         self.port_actif = ""
         self.baud_actif = BAUDRATE_DEFAUT
         self.info_materiel = "Simulé"
+        self.dernier_diagnostic = ""
 
     def detecter_et_ouvrir(self) -> bool:
         self.fermer()
@@ -313,19 +364,49 @@ class LecteurRadarLD2450:
             from serial.tools import list_ports
         except ImportError:
             self.info_materiel = "Simulé"
+            self.dernier_diagnostic = "pyserial absent"
+            print("[RADAR] Module Python pyserial introuvable.")
             return False
 
         est_windows = sys.platform.startswith("win")
         candidats: list[str] = []
-        for p in list_ports.comports():
-            if not est_windows and p.device.startswith("/dev/ttyS") and (not p.hwid or p.hwid == "n/a"):
-                continue
-            desc = (p.description or "").upper()
-            if p.vid in PUCES_USB_TTL or any(k in desc for k in ("CH34", "CP210", "FTDI", "USB", "ACM", "AMA")):
-                candidats.insert(0, p.device)
-            else:
-                candidats.append(p.device)
+        chemins_reels_vus: set[str] = set()
 
+        def ajouter_candidat(chemin: str, prioritaire: bool = False):
+            if not chemin:
+                return
+            if not est_windows and not os.path.exists(chemin):
+                return
+            reel = os.path.realpath(chemin) if not est_windows else chemin
+            if reel in chemins_reels_vus:
+                return
+            chemins_reels_vus.add(reel)
+            if prioritaire:
+                candidats.insert(0, chemin)
+            else:
+                candidats.append(chemin)
+
+        # 1. Ports UART natifs de la Raspberry Pi (/dev/serial0 -> ttyS0 ou ttyAMA0)
+        if not est_windows:
+            for port_rpi in ("/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0", "/dev/ttyAMA10"):
+                ajouter_candidat(port_rpi, prioritaire=True)
+
+        # 2. Adaptateurs USB-TTL (/dev/ttyUSB*, /dev/ttyACM*, COMx)
+        for p in list_ports.comports():
+            desc = (p.description or "").upper()
+            est_usb_ttl = (p.vid in PUCES_USB_TTL) or any(
+                k in desc for k in ("CH34", "CP210", "FTDI", "USB", "ACM", "AMA", "SERIAL")
+            )
+            ajouter_candidat(p.device, prioritaire=est_usb_ttl)
+
+        if not candidats:
+            self.connecte = False
+            self.info_materiel = "Simulé"
+            self.dernier_diagnostic = "Aucun port série trouvé"
+            print("[RADAR] Aucun port série disponible.")
+            return False
+
+        erreurs_ports: list[str] = []
         for port in candidats:
             for baud_str in BAUDRATES_SUPPORTES:
                 baud = int(baud_str)
@@ -336,16 +417,25 @@ class LecteurRadarLD2450:
                         bytesize=serial.EIGHTBITS,
                         parity=serial.PARITY_NONE,
                         stopbits=serial.STOPBITS_ONE,
-                        timeout=0.03,
+                        timeout=0.04,
                     )
                     try:
                         ser.dtr = False
                         ser.rts = False
                     except Exception:
                         pass
+
+                    # Sortir le LD2450 d'un éventuel mode configuration resté actif
+                    try:
+                        ser.write(CMD_END_CONFIG)
+                        ser.flush()
+                    except Exception:
+                        pass
+
+                    time.sleep(0.05)
                     ser.reset_input_buffer()
                     scan = bytearray()
-                    fin = time.monotonic() + 0.25
+                    fin = time.monotonic() + 0.50
                     while time.monotonic() < fin:
                         data = ser.read(ser.in_waiting or 1)
                         if data:
@@ -359,13 +449,18 @@ class LecteurRadarLD2450:
                                     self.port_actif = port
                                     self.baud_actif = baud
                                     self.info_materiel = f"LD2450 ({port})"
+                                    self.dernier_diagnostic = f"OK sur {port} @ {baud}"
+                                    print(f"[RADAR] HLK-LD2450 détecté sur {port} ({baud} bauds).")
                                     return True
                     ser.close()
-                except Exception:
+                except Exception as exc:
+                    erreurs_ports.append(f"{port} : {exc}")
                     continue
 
         self.connecte = False
         self.info_materiel = "Simulé"
+        self.dernier_diagnostic = erreurs_ports[0] if erreurs_ports else "Aucune trame LD2450 reçue"
+        print(f"[RADAR] Non détecté ({self.dernier_diagnostic}). Ports testés : {candidats}")
         return False
 
     def lire_derniere_trame(self) -> tuple[bool, bytes | None]:
@@ -826,11 +921,11 @@ class InterfaceRadar:
     @property
     def libelle_mode_systeme(self) -> str:
         if self.radar.connecte and self.moteurs.connecte:
-            return "MODE RÉEL (Radar + Moteurs)"
+            return f"MODE RÉEL ({self.radar.info_materiel} + {self.moteurs.info_materiel})"
         if self.moteurs.connecte and not self.radar.connecte:
-            return "SEMI-SIM (Moteurs réels • Radar simulé)"
+            return f"SEMI-SIM ({self.moteurs.info_materiel} • Radar simulé)"
         if self.radar.connecte and not self.moteurs.connecte:
-            return "SEMI-SIM (Radar réel • Moteurs simulés)"
+            return f"SEMI-SIM ({self.radar.info_materiel} • Moteurs simulés)"
         return "SIMULATION (Cibles 3D + Trames générées)"
 
     def _configurer_fenetre(self):
@@ -855,12 +950,10 @@ class InterfaceRadar:
         radar_trouve = self.radar.detecter_et_ouvrir()
         if radar_trouve:
             self.radar.activer_multi_cibles()
-            # Le radar est branché : effacer toute cible simulée, afficher uniquement ce qu'il voit
             for c in self.cibles:
                 c.reinitialiser_vide()
             self.derniere_trame = ENTETE_TRAME + b"\x00" * 24 + FIN_TRAME
         else:
-            # Le radar n'est pas branché : générer des cibles aléatoires en simulation
             for c in self.cibles:
                 c.initialiser_aleatoire()
         self.dessiner()
@@ -954,7 +1047,6 @@ class InterfaceRadar:
         if self.radar.connecte:
             liaison_ok, trame_recue = self.radar.lire_derniere_trame()
             if not liaison_ok:
-                # Déconnexion détectée en cours d'exécution -> bascule vers simulation
                 for c in self.cibles:
                     c.initialiser_aleatoire()
             elif trame_recue is not None:
@@ -1073,7 +1165,6 @@ class InterfaceRadar:
         taille_st = max(6, round(8 * e))
         f_st = tkfont.Font(family="Arial", size=taille_st, weight="bold")
 
-        # Si la fenêtre est trop étroite, passer au libellé compact puis réduire la taille si nécessaire
         if f_st.measure(texte_statut) + 14 * e > espace_max_badge:
             texte_statut = texte_statut.split(" (")[0]
             while taille_st > 6 and f_st.measure(texte_statut) + 12 * e > espace_max_badge:
